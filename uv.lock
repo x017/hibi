@@ -1,0 +1,24 @@
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "hibi"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "nexa-ui" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "nexa-ui" }]
+
+[[package]]
+name = "nexa-ui"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/8e/7721c2135e71df66be2d54a89ac09b731473b4e8b9c697649a816a67e77f/nexa_ui-1.4.0.tar.gz", hash = "sha256:523e75f348decc8f101a573091fc5092e12205614fd7e2c287ba43ae5c20de18", size = 1289290, upload-time = "2026-11-13T20:42:00.54Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/05/e6/c58e9969c4e017a66f240401f6abc72bd43139784d914a6314a804f397dd/nexa_ui-1.4.0-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8fa1980209120b5f2816f2f908ed18c9703af66074691c3b57062a4a75075cbb", size = 966936, upload-time = "2026-11-13T20:41:47.423Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/b0/e76496bcf062ceb3f9f4b223bd9d3ef77220274f3de7576ee76abb29eb85/nexa_ui-1.4.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:afdf5c6b5968418e2dcbf5ecf13474d2f67643a81387f26dfbf64780ce412a75", size = 973817, upload-time = "2026-11-13T20:41:53.595Z" },
+]
