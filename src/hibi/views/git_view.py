@@ -1,7 +1,12 @@
+"""Git Workbench — LazyGit Split Workbench, Commit Graph, Forward Chronological Flow DAG, and Blame + Console."""
+
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Optional
+
 import nexa as ui
+from nexa._context_var import get_current_ui
 
 from ..git_info import (
     git_checkout_branch,
@@ -36,206 +41,307 @@ from ..git_info import (
 from ..i18n import tr
 from ..state import HibiState
 
-
-COMMIT_ACTIONS = ["feat", "fix", "refactor", "docs", "chore", "test", "perf", "style", "ci", "build"]
-
-_lazy_pane: int = 0               # 0=Files, 1=Branches, 2=Commits, 3=Stashes
-_diff_split_mode: int = 0         # 0=Split, 1=Inline
-
-# Diff target tracking
-_diff_kind: str = "worktree"      # "worktree" | "staged" | "commit" | "stash"
+# --- View State ---
+_lazy_split_ratio: float = 0.42
+_lazy_subpane: int = 0  # 0=Files, 1=Branches & Tags, 2=Commits, 3=Stashes
+_diff_side_by_side: bool = True
+_diff_kind: str = "worktree"  # "worktree" | "staged" | "commit" | "stash"
 _diff_path: str = ""
 _diff_sha: str = ""
 _diff_stash_ref: str = ""
 
-# Commit composer state
-_act_idx: int = 0
-_commit_scope: str = ""
 _commit_summary: str = ""
 _commit_body: str = ""
-_show_commit_body: bool = False
 _commit_amend: bool = False
+_show_commit_body: bool = False
 
-# Branch / Tag / Stash inputs
 _new_branch_name: str = ""
 _new_tag_name: str = ""
-_stash_msg: str = ""
+_new_stash_msg: str = ""
 _stash_untracked: bool = True
 
-# Commit graph & DAG state
-_selected_graph_row: int = 0
-_graph_commit_file_idx: int = 0
+_cg_split_ratio: float = 0.44
+_cg_stacked_layout: bool = False
+_cg_selected_idx: int = 0
+_cg_selected_file: str = ""
+
+_dag_selected_node: int = 0
 _dag_top_down: bool = False
-_dag_selected: int = -1
 
-# Node editor state
-_node_view = ui.NodeView(0.0, 0.0, 0.95)
-_new_arch_node_title: str = ""
-_new_arch_node_note: str = ""
-
-# Blame & Terminal state
 _blame_file_idx: int = 0
-_term_buf: ui.TerminalBuffer | None = None
+_term_state: Optional[ui.TerminalBuffer] = None
 _term_project_id: str = ""
 
-_lazy_split_ratio: float = 0.44
-_graph_split_ratio: float = 0.48
 
-
-def _ensure_terminal(repo_path: str, proj_id: str) -> ui.TerminalBuffer:
-    global _term_buf, _term_project_id
-    if _term_buf is None or _term_project_id != proj_id:
-        _term_buf = ui.TerminalBuffer()
-        _term_project_id = proj_id
-        _term_buf.write(
-            "\x1b[1;36mHibi Git Console\x1b[0m — type any git subcommand (e.g. `status -sb`, `log -n 5 --oneline`, `branch -vv`)\n"
+def _ensure_terminal(repo_path: str, project_id: str) -> ui.TerminalBuffer:
+    global _term_state, _term_project_id
+    if _term_state is None or _term_project_id != project_id:
+        _term_state = ui.TerminalBuffer()
+        _term_project_id = project_id
+        _term_state.write(
+            f"\x1b[1;36mHibi Git Console\x1b[0m — bound to \x1b[33m{repo_path}\x1b[0m\n"
+            "Type any git subcommand (e.g. `status -sb`, `log --oneline -8`, `branch -vv`).\n\n"
         )
-        _term_buf.write(f"\x1b[90mRepository: {repo_path}\x1b[0m\n")
-    return _term_buf
+    return _term_state
+
+
+def _run_and_refresh(state: HibiState, ok: bool, msg: str) -> None:
+    state.refresh_git()
+    state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
+
+
+def _request_repaint() -> None:
+    try:
+        ctx = get_current_ui()
+        if ctx is not None and ctx.raw_handle:
+            ctx.request_wakeup(0.01)
+    except Exception:
+        pass
+
+
+def _viewport_h(default: float = 880.0) -> float:
+    try:
+        return float(get_current_ui().viewport_size.y)
+    except Exception:
+        return default
+
+
+def _draw_file_switcher_bar(
+    scope_id: str,
+    file_entries: list[tuple[str, str, str]],
+    active_key: str,
+) -> Optional[tuple[str, str, str]]:
+    """Render a spacious Prev / Select-All-Files / Next bar + windowed quick-select pills.
+
+    ``file_entries`` items are ``(kind, status_code, file_path)``.
+    Returns the newly selected tuple if the user switched files on this frame, else None.
+    """
+    if not file_entries:
+        return None
+
+    cur_idx = 0
+    for idx, (k, _, p) in enumerate(file_entries):
+        if f"{k}:{p}" == active_key:
+            cur_idx = idx
+            break
+
+    chosen: Optional[tuple[str, str, str]] = None
+    total = len(file_entries)
+    options = [f"{i + 1}/{total} · [{st}] {p}" for i, (_, st, p) in enumerate(file_entries)]
+
+    with ui.id_scope(scope_id):
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+            if ui.button(
+                "",
+                icon=ui.Icon.CHEVRON_LEFT,
+                variant=ui.ButtonVariant.OUTLINE,
+                disabled=total <= 1,
+            ):
+                chosen = file_entries[(cur_idx - 1) % total]
+
+            picked_idx = ui.select("file_picker_sel", options, cur_idx, width=ui.GROW())
+            if picked_idx != cur_idx and 0 <= picked_idx < total:
+                chosen = file_entries[picked_idx]
+
+            if ui.button(
+                "",
+                icon=ui.Icon.CHEVRON_RIGHT,
+                variant=ui.ButtonVariant.OUTLINE,
+                disabled=total <= 1,
+            ):
+                chosen = file_entries[(cur_idx + 1) % total]
+
+        if total > 1:
+            win_start = max(0, min(cur_idx - 2, max(0, total - 5)))
+            win_end = min(total, win_start + 5)
+            with ui.row(width=ui.FILL, gap=6, wrap=False, align=ui.Align.CENTER):
+                for idx in range(win_start, win_end):
+                    k, st, p = file_entries[idx]
+                    is_sel = idx == cur_idx
+                    short_name = Path(p).name
+                    with ui.id_scope(f"qpill_{idx}_{p}"):
+                        if ui.button(
+                            f"{st} {short_name}",
+                            variant=ui.ButtonVariant.SECONDARY if is_sel else ui.ButtonVariant.GHOST,
+                            selected=is_sel,
+                        ):
+                            if not is_sel:
+                                chosen = (k, st, p)
+                if total > 5:
+                    ui.muted(f"({total} files)")
+
+    return chosen
 
 
 def draw_git_view(state: HibiState) -> None:
     proj = state.active_project
     if not proj:
         return
-
-    repo_path = proj["repo_path"]
     gs = state.git_stats
+    repo_path = proj["repo_path"]
+    gh_url = proj.get("github_url", "") or gs.remote_url
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=20, gap=12, direction=state.direction):
-        # --- Top Unified Git Toolbar ---
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-            with ui.column(gap=2, width=ui.GROW()):
-                with ui.row(gap=8, align=ui.Align.CENTER):
-                    ui.heading(f"{tr(state, 'nav_git')} — {proj['name']}", level=1)
+    # Clamp tab index to 4 tabs (Node Map removed)
+    if state.git_tab > 3:
+        state.git_tab = 0
+
+    staged_cnt = sum(1 for f in gs.status_files if f.staged)
+    unstaged_cnt = sum(1 for f in gs.status_files if f.has_unstaged)
+
+    with ui.column(width=ui.FILL, height=ui.FILL, pad=24, gap=12, direction=state.direction):
+        # --- Spacious Single-Row Top Header ---
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+            with ui.column(gap=4, width=ui.GROW()):
+                ui.heading(f"{proj['name']} — {tr(state, 'nav_git')}", level=2)
+                with ui.row(align=ui.Align.CENTER, gap=8):
                     if gs.valid:
                         ui.badge(f"⎇ {gs.branch}", tone=ui.Tone.ACCENT)
-                        staged_n = sum(1 for f in gs.status_files if f.staged)
-                        unstaged_n = sum(1 for f in gs.status_files if f.has_unstaged)
-                        ui.badge(
-                            f"+{staged_n} staged · ~{unstaged_n} changed",
-                            tone=ui.Tone.WARNING if (staged_n or unstaged_n) else ui.Tone.SUCCESS,
-                        )
                         if gs.ahead or gs.behind:
                             ui.badge(f"↑{gs.ahead} ↓{gs.behind}", tone=ui.Tone.INFO)
+                        if staged_cnt or unstaged_cnt:
+                            ui.badge(
+                                f"+{staged_cnt} staged · ~{unstaged_cnt} unstaged",
+                                tone=ui.Tone.WARNING,
+                            )
+                        else:
+                            ui.badge("Clean", tone=ui.Tone.SUCCESS)
+                    ui.muted(repo_path)
 
             if gs.valid:
-                with ui.id_scope("git_remote_bar"):
-                    if ui.button("Fetch", icon=ui.Icon.DOWNLOAD, variant=ui.ButtonVariant.GHOST):
-                        ok, msg = git_fetch(repo_path)
-                        state.refresh_git()
-                        state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                    if ui.button("Pull", icon=ui.Icon.ARROW_DOWN, variant=ui.ButtonVariant.SECONDARY):
-                        ok, msg = git_pull(repo_path)
-                        state.refresh_git()
-                        state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                    if ui.button("Push", icon=ui.Icon.UPLOAD, variant=ui.ButtonVariant.SECONDARY):
-                        ok, msg = git_push(repo_path)
-                        state.refresh_git()
-                        state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                    if ui.button("Refresh", icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.OUTLINE):
-                        state.refresh_git()
-                        state.notify("Git state refreshed", ui.Tone.ACCENT)
+                if ui.button("Fetch", icon=ui.Icon.DOWNLOAD, variant=ui.ButtonVariant.OUTLINE):
+                    ok, msg = git_fetch(repo_path)
+                    _run_and_refresh(state, ok, msg)
+                if ui.button("Pull", icon=ui.Icon.ARROW_DOWN, variant=ui.ButtonVariant.OUTLINE):
+                    ok, msg = git_pull(repo_path)
+                    _run_and_refresh(state, ok, msg)
+                if ui.button("Push", icon=ui.Icon.UPLOAD, variant=ui.ButtonVariant.SECONDARY):
+                    ok, msg = git_push(repo_path)
+                    _run_and_refresh(state, ok, msg)
+            if gh_url:
+                if ui.button("Remote", icon=ui.Icon.EXTERNAL_LINK, variant=ui.ButtonVariant.GHOST):
+                    ui.open_url(gh_url)
+            if ui.button("Refresh", icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.GHOST):
+                state.refresh_git()
 
         if not gs.valid:
-            ui.empty_state(
-                "Not a Git Repository",
-                description=f"{repo_path} does not contain a valid .git working tree.",
-                icon=ui.Icon.GIT_BRANCH,
-            )
+            with ui.card(width=ui.FILL, pad=28, gap=12):
+                ui.alert(
+                    f"'{repo_path}' is not initialized as a Git repository yet.",
+                    title="No Git Repository Detected",
+                    tone=ui.Tone.WARNING,
+                )
             return
 
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-            state.git_tab = ui.tabs(
-                "git_main_tabs",
-                [
-                    "LazyGit Workbench",
-                    "Commit Graph",
-                    "Node Editor Map",
-                    "Flow Graph (DAG)",
-                    "Blame & Console",
-                ],
-                state.git_tab,
-            )
+        # 4 Focused Git Workbench Tabs (Node Map removed)
+        tab_labels = [
+            tr(state, "lazygit"),
+            tr(state, "commit_graph"),
+            tr(state, "flow_dag"),
+            tr(state, "blame_console"),
+        ]
+        state.git_tab = ui.tabs("git_workbench_tabs", tab_labels, state.git_tab)
 
         if state.git_tab == 0:
-            _draw_lazygit_workbench(state, repo_path)
+            _draw_lazygit_tab(state, repo_path)
         elif state.git_tab == 1:
             _draw_commit_graph_tab(state, repo_path)
         elif state.git_tab == 2:
-            _draw_node_editor_tab(state, proj["id"], repo_path)
-        elif state.git_tab == 3:
-            _draw_flow_dag_tab(state)
+            _draw_flow_dag_tab(state, repo_path)
         else:
             _draw_blame_and_console_tab(state, proj["id"], repo_path)
 
 
-def _draw_lazygit_workbench(state: HibiState, repo_path: str) -> None:
-    global _lazy_pane, _diff_split_mode, _diff_kind, _diff_path, _diff_sha, _diff_stash_ref
-    global _act_idx, _commit_scope, _commit_summary, _commit_body, _show_commit_body, _commit_amend
-    global _new_branch_name, _new_tag_name, _stash_msg, _stash_untracked, _lazy_split_ratio
+# ---------------------------------------------------------------------------
+# TAB 0: LazyGit Interactive Split Workbench
+# ---------------------------------------------------------------------------
+
+def _draw_lazygit_tab(state: HibiState, repo_path: str) -> None:
+    global _lazy_split_ratio, _lazy_subpane, _diff_side_by_side
+    global _diff_kind, _diff_path, _diff_sha, _diff_stash_ref
+    global _commit_summary, _commit_body, _commit_amend, _show_commit_body
+    global _new_branch_name, _new_tag_name, _new_stash_msg, _stash_untracked
 
     gs = state.git_stats
     staged_files = [f for f in gs.status_files if f.staged]
     unstaged_files = [f for f in gs.status_files if f.has_unstaged]
+    vh = _viewport_h()
 
-    if not _diff_path and not _diff_sha and not _diff_stash_ref:
-        if unstaged_files:
-            _diff_kind = "worktree"
-            _diff_path = unstaged_files[0].path
-        elif staged_files:
-            _diff_kind = "staged"
-            _diff_path = staged_files[0].path
-        elif gs.recent_commits:
-            _diff_kind = "commit"
-            _diff_sha = gs.recent_commits[0].full_sha
-
-    with ui.split("lazygit_split", _lazy_split_ratio, width=ui.FILL, height=ui.GROW()) as sp:
-        # ================= LEFT PANE: LazyGit Panels + Commit Composer =================
-        with ui.column(width=ui.FILL, height=ui.FILL, gap=10, pad_right=8):
-            _lazy_pane = ui.segmented(
-                "lazy_pane_seg",
+    with ui.split(
+        "lazygit_main_split",
+        _lazy_split_ratio,
+        vertical=False,
+        min_first=320.0,
+        min_second=420.0,
+        width=ui.FILL,
+        height=ui.GROW(),
+    ) as sp:
+        # ================= LEFT PANE: LazyGit Panels =================
+        with ui.column(width=ui.FILL, height=ui.FILL, gap=12):
+            prev_sub = _lazy_subpane
+            _lazy_subpane = ui.segmented(
+                "lazygit_subpane_seg",
                 [
-                    f"1:Files ({len(gs.status_files)})",
-                    f"2:Branches ({len(gs.branches)})",
-                    f"3:Commits ({len(gs.recent_commits)})",
-                    f"4:Stashes ({len(gs.stashes)})",
+                    f"Files ({len(gs.status_files)})",
+                    f"Branches ({len(gs.branches)})",
+                    f"Log ({len(gs.recent_commits)})",
+                    f"Stash ({len(gs.stashes)})",
                 ],
-                _lazy_pane,
+                _lazy_subpane,
+                full_width=True,
             )
 
-            with ui.card(id="lazy_panel_card", width=ui.FILL, height=ui.GROW(), pad=12, gap=8):
-                if _lazy_pane == 0:
-                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
+            # Sync diff inspector context cleanly when switching LazyGit sub-panes
+            if _lazy_subpane != prev_sub:
+                if _lazy_subpane == 0:
+                    if unstaged_files:
+                        _diff_kind = "worktree"
+                        _diff_path = unstaged_files[0].path
+                    elif staged_files:
+                        _diff_kind = "staged"
+                        _diff_path = staged_files[0].path
+                elif _lazy_subpane == 2 and gs.recent_commits:
+                    _diff_kind = "commit"
+                    if not _diff_sha:
+                        _diff_sha = gs.recent_commits[0].full_sha
+                    c_fs = git_commit_files(repo_path, _diff_sha)
+                    _diff_path = c_fs[0][1] if c_fs else ""
+                elif _lazy_subpane == 3 and gs.stashes:
+                    _diff_kind = "stash"
+                    _diff_stash_ref = gs.stashes[0].ref
+                _request_repaint()
+
+            # --- SUBPANE 0: Working Tree & Staged Index + Spacious Commit Composer ---
+            if _lazy_subpane == 0:
+                with ui.card(width=ui.FILL, height=ui.GROW(), pad=16, gap=12):
+                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                        ui.icon(ui.Icon.GIT_BRANCH, size=16, color=ui.Color.ACCENT)
                         ui.heading("Working Tree & Index", level=4)
                         ui.spacer()
-                        if ui.button("Stage All", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.SECONDARY):
-                            ok, msg = git_stage_all(repo_path)
-                            state.refresh_git()
-                            state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
+                        if unstaged_files:
+                            if ui.button("Stage All", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.SECONDARY):
+                                ok, msg = git_stage_all(repo_path)
+                                if ok and gs.status_files:
+                                    _diff_kind = "staged"
+                                    _diff_path = gs.status_files[0].path
+                                _run_and_refresh(state, ok, msg)
                         if staged_files:
-                            if ui.button("Unstage All", icon=ui.Icon.MINUS, variant=ui.ButtonVariant.GHOST):
+                            if ui.button("Unstage All", variant=ui.ButtonVariant.GHOST):
                                 ok, msg = git_unstage_all(repo_path)
-                                state.refresh_git()
-                                state.notify(msg, ui.Tone.ACCENT if ok else ui.Tone.DANGER)
-                        if gs.status_files:
-                            if ui.button("Quick Stash", icon=ui.Icon.ARCHIVE, variant=ui.ButtonVariant.OUTLINE):
-                                ok, msg = git_stash_push(repo_path, "Quick stash from Hibi")
-                                state.refresh_git()
-                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
+                                if ok and gs.status_files:
+                                    _diff_kind = "worktree"
+                                    _diff_path = gs.status_files[0].path
+                                _run_and_refresh(state, ok, msg)
 
-                    with ui.scroll("lazy_files_scroll", width=ui.FILL, height=ui.FILL):
-                        with ui.column(width=ui.FILL, gap=8):
-                            if not gs.status_files:
-                                ui.empty_state(
-                                    "Working tree clean",
-                                    description="All changes are committed. Switch to Branches or Commits to inspect history.",
-                                    icon=ui.Icon.CHECK,
-                                )
-                            else:
-                                ui.muted(f"STAGED CHANGES ({len(staged_files)})")
+                    files_sc_h = max(175.0, vh - (545.0 if _show_commit_body else 470.0))
+                    with ui.scroll("lazy_files_scroll", width=ui.FILL, height=files_sc_h):
+                        with ui.column(width=ui.FILL, gap=12):
+                            # Staged section
+                            with ui.column(width=ui.FILL, gap=6):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                    ui.badge(f"Staged ({len(staged_files)})", tone=ui.Tone.SUCCESS)
+                                    ui.muted("Ready to commit")
                                 if not staged_files:
-                                    ui.muted("No staged files.")
+                                    ui.muted("No staged files yet.")
                                 for idx, sf in enumerate(staged_files):
                                     is_active = _diff_kind == "staged" and _diff_path == sf.path
                                     with ui.id_scope(f"stg_{idx}_{sf.path}"):
@@ -249,21 +355,33 @@ def _draw_lazygit_workbench(state: HibiState, repo_path: str) -> None:
                                             ):
                                                 _diff_kind = "staged"
                                                 _diff_path = sf.path
-                                            if ui.button("Unstage", variant=ui.ButtonVariant.OUTLINE):
+                                                _request_repaint()
+                                            if ui.button(
+                                                "",
+                                                icon=ui.Icon.MINUS,
+                                                variant=ui.ButtonVariant.OUTLINE,
+                                            ):
                                                 ok, msg = git_unstage_file(repo_path, sf.path)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.ACCENT if ok else ui.Tone.DANGER)
+                                                _diff_kind = "worktree"
+                                                _diff_path = sf.path
+                                                _run_and_refresh(state, ok, msg)
 
-                                ui.separator()
-                                ui.muted(f"UNSTAGED / UNTRACKED ({len(unstaged_files)})")
+                            ui.separator()
+
+                            # Unstaged section
+                            with ui.column(width=ui.FILL, gap=6):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                    ui.badge(f"Unstaged ({len(unstaged_files)})", tone=ui.Tone.WARNING)
+                                    ui.muted("Modified or untracked in working tree")
                                 if not unstaged_files:
-                                    ui.muted("No unstaged modifications.")
+                                    ui.muted("Working tree clean — open Commits to inspect history.")
                                 for idx, uf in enumerate(unstaged_files):
                                     is_active = _diff_kind == "worktree" and _diff_path == uf.path
                                     st_code = "?" if uf.untracked else uf.worktree_status
+                                    tone = ui.Tone.INFO if uf.untracked else ui.Tone.WARNING
                                     with ui.id_scope(f"ust_{idx}_{uf.path}"):
                                         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                            ui.badge(st_code, tone=ui.Tone.WARNING if not uf.untracked else ui.Tone.INFO)
+                                            ui.badge(st_code, tone=tone)
                                             if ui.button(
                                                 uf.path,
                                                 variant=ui.ButtonVariant.SECONDARY if is_active else ui.ButtonVariant.GHOST,
@@ -272,675 +390,620 @@ def _draw_lazygit_workbench(state: HibiState, repo_path: str) -> None:
                                             ):
                                                 _diff_kind = "worktree"
                                                 _diff_path = uf.path
-                                            if ui.button("Stage", variant=ui.ButtonVariant.SECONDARY):
-                                                ok, msg = git_stage_file(repo_path, uf.path)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if ui.confirm_button("Discard", confirm_label="Sure?"):
-                                                ok, msg = git_discard_file(repo_path, uf.path, untracked=uf.untracked)
-                                                if _diff_path == uf.path:
-                                                    _diff_path = ""
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.WARNING if ok else ui.Tone.DANGER)
-
-                elif _lazy_pane == 1:
-                    with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
-                        _new_branch_name = ui.input(
-                            "lazy_new_branch",
-                            _new_branch_name,
-                            placeholder="feature/new-branch...",
-                            clearable=True,
-                            width=ui.GROW(),
-                        )
-                        if ui.button("Checkout -b", icon=ui.Icon.GIT_BRANCH, variant=ui.ButtonVariant.PRIMARY):
-                            if _new_branch_name.strip():
-                                ok, msg = git_create_branch(repo_path, _new_branch_name, checkout=True)
-                                if ok:
-                                    _new_branch_name = ""
-                                state.refresh_git()
-                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-
-                    with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
-                        _new_tag_name = ui.input(
-                            "lazy_new_tag",
-                            _new_tag_name,
-                            placeholder="v1.0.0 tag at HEAD...",
-                            clearable=True,
-                            width=ui.GROW(),
-                        )
-                        if ui.button("+ Tag", icon=ui.Icon.TAG, variant=ui.ButtonVariant.OUTLINE):
-                            if _new_tag_name.strip():
-                                ok, msg = git_create_tag(repo_path, _new_tag_name)
-                                if ok:
-                                    _new_tag_name = ""
-                                state.refresh_git()
-                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-
-                    with ui.scroll("lazy_branches_scroll", width=ui.FILL, height=ui.FILL):
-                        with ui.column(width=ui.FILL, gap=6):
-                            ui.muted("LOCAL & REMOTE BRANCHES")
-                            for idx, br in enumerate(gs.branches):
-                                with ui.id_scope(f"br_{idx}_{br.name}"):
-                                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                        if br.is_current:
-                                            ui.badge("* HEAD", tone=ui.Tone.SUCCESS)
-                                        elif br.is_remote:
-                                            ui.badge("remote", tone=ui.Tone.INFO)
-                                        else:
-                                            ui.badge("local", tone=ui.Tone.NEUTRAL)
-
-                                        with ui.column(width=ui.GROW(), gap=1):
-                                            ui.label(f"{br.name}  ({br.short_sha})")
-                                            if br.subject:
-                                                ui.muted(f"{br.track + ' · ' if br.track else ''}{br.subject[:40]}")
-
-                                        if not br.is_current:
-                                            if ui.button("Switch", variant=ui.ButtonVariant.SECONDARY):
-                                                ok, msg = git_checkout_branch(repo_path, br.name)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if ui.button("Merge", variant=ui.ButtonVariant.GHOST):
-                                                ok, msg = git_merge_branch(repo_path, br.name)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if not br.is_remote:
-                                                if ui.confirm_button("Del", confirm_label="Delete?"):
-                                                    ok, msg = git_delete_branch(repo_path, br.name)
-                                                    state.refresh_git()
-                                                    state.notify(msg, ui.Tone.NEUTRAL if ok else ui.Tone.DANGER)
-
-                            if gs.tags:
-                                ui.separator()
-                                ui.muted("TAGS")
-                                for idx, tg in enumerate(gs.tags):
-                                    with ui.id_scope(f"tg_{idx}_{tg.name}"):
-                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                            ui.badge(f"🏷 {tg.name}", tone=ui.Tone.WARNING)
-                                            ui.muted(f"{tg.short_sha} · {tg.subject[:34]}")
-                                            ui.spacer()
-                                            if ui.confirm_button("Del", confirm_label="Drop?"):
-                                                ok, msg = git_delete_tag(repo_path, tg.name)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.NEUTRAL if ok else ui.Tone.DANGER)
-
-                elif _lazy_pane == 2:
-                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                        ui.heading("Commit Log", level=4)
-                        ui.spacer()
-                        if len(gs.recent_commits) >= 2:
-                            with ui.id_scope("lazy_undo_head"):
-                                if ui.confirm_button("Undo Last (Soft)", confirm_label="Reset HEAD~1?"):
-                                    ok, msg = git_undo_last_commit(repo_path)
-                                    state.refresh_git()
-                                    state.notify(msg, ui.Tone.ACCENT if ok else ui.Tone.DANGER)
-
-                    with ui.scroll("lazy_commits_scroll", width=ui.FILL, height=ui.FILL):
-                        with ui.column(width=ui.FILL, gap=6):
-                            for idx, cm in enumerate(gs.recent_commits):
-                                is_sel = _diff_kind == "commit" and _diff_sha == cm.full_sha
-                                with ui.id_scope(f"cm_card_{idx}_{cm.sha}"):
-                                    with ui.card(width=ui.FILL, pad=8, gap=4, selected=is_sel):
-                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                            ui.code(cm.sha[:7])
-                                            ui.badge(cm.action, tone=ui.Tone.ACCENT)
-                                            if cm.refs:
-                                                ui.badge(cm.refs[:24], tone=ui.Tone.SUCCESS)
-                                            ui.spacer()
-                                            ui.muted(cm.date_iso)
-
-                                        ui.label(cm.subject)
-                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                            ui.muted(cm.author)
-                                            ui.spacer()
+                                                _request_repaint()
                                             if ui.button(
-                                                "Diff",
-                                                variant=ui.ButtonVariant.SECONDARY if is_sel else ui.ButtonVariant.OUTLINE,
+                                                "",
+                                                icon=ui.Icon.PLUS,
+                                                variant=ui.ButtonVariant.SECONDARY,
                                             ):
-                                                _diff_kind = "commit"
-                                                _diff_sha = cm.full_sha
-                                                c_files = git_commit_files(repo_path, cm.full_sha)
-                                                _diff_path = c_files[0][1] if c_files else ""
-                                            if ui.button("Cherry-Pick", variant=ui.ButtonVariant.GHOST):
-                                                ok, msg = git_cherry_pick(repo_path, cm.full_sha)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if ui.confirm_button("Revert", confirm_label="Revert?"):
-                                                ok, msg = git_revert_commit(repo_path, cm.full_sha)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.WARNING if ok else ui.Tone.DANGER)
+                                                ok, msg = git_stage_file(repo_path, uf.path)
+                                                _diff_kind = "staged"
+                                                _diff_path = uf.path
+                                                _run_and_refresh(state, ok, msg)
+                                            if ui.button(
+                                                "",
+                                                icon=ui.Icon.TRASH,
+                                                variant=ui.ButtonVariant.GHOST,
+                                            ):
+                                                ok, msg = git_discard_file(repo_path, uf.path, untracked=uf.untracked)
+                                                _run_and_refresh(state, ok, msg)
 
-                else:
-                    with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
-                        _stash_msg = ui.input(
-                            "lazy_stash_msg",
-                            _stash_msg,
-                            placeholder="Stash description...",
-                            clearable=True,
-                            width=ui.GROW(),
-                        )
-                        with ui.id_scope("stash_u_chk"):
-                            _stash_untracked = ui.checkbox("-u", _stash_untracked)
-                        if ui.button("Push Stash", icon=ui.Icon.ARCHIVE, variant=ui.ButtonVariant.PRIMARY):
-                            ok, msg = git_stash_push(repo_path, _stash_msg, include_untracked=_stash_untracked)
-                            if ok:
-                                _stash_msg = ""
-                            state.refresh_git()
-                            state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
+                # Un-cramped 2-Row Commit Composer Card
+                with ui.card(width=ui.FILL, pad=16, gap=10):
+                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                        ui.heading("Commit Composer", level=4)
+                        ui.spacer()
+                        if ui.button(
+                            "Hide Body" if _show_commit_body else "+ Description",
+                            variant=ui.ButtonVariant.GHOST,
+                        ):
+                            _show_commit_body = not _show_commit_body
+                        if gs.recent_commits:
+                            if ui.button("Undo HEAD~1", icon=ui.Icon.ROTATE_CCW, variant=ui.ButtonVariant.GHOST):
+                                ok, msg = git_undo_last_commit(repo_path)
+                                _run_and_refresh(state, ok, msg)
 
-                    with ui.scroll("lazy_stash_scroll", width=ui.FILL, height=ui.FILL):
-                        with ui.column(width=ui.FILL, gap=6):
-                            if not gs.stashes:
-                                ui.empty_state(
-                                    "No stashes saved",
-                                    description="Stash dirty working-tree files before switching branches or pulling.",
-                                    icon=ui.Icon.ARCHIVE,
-                                )
-                            for idx, st in enumerate(gs.stashes):
-                                is_sel = _diff_kind == "stash" and _diff_stash_ref == st.ref
-                                with ui.id_scope(f"stash_{idx}_{st.ref}"):
-                                    with ui.card(width=ui.FILL, pad=10, gap=4, selected=is_sel):
-                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
-                                            ui.badge(st.ref, tone=ui.Tone.INFO)
-                                            if st.branch:
-                                                ui.muted(f"on {st.branch}")
-                                            ui.spacer()
-                                            if ui.button("Inspect", variant=ui.ButtonVariant.SECONDARY if is_sel else ui.ButtonVariant.GHOST):
-                                                _diff_kind = "stash"
-                                                _diff_stash_ref = st.ref
-                                            if ui.button("Apply", variant=ui.ButtonVariant.OUTLINE):
-                                                ok, msg = git_stash_apply(repo_path, st.ref)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if ui.button("Pop", variant=ui.ButtonVariant.SECONDARY):
-                                                ok, msg = git_stash_pop(repo_path, st.ref)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
-                                            if ui.confirm_button("Drop", confirm_label="Drop?"):
-                                                ok, msg = git_stash_drop(repo_path, st.ref)
-                                                state.refresh_git()
-                                                state.notify(msg, ui.Tone.NEUTRAL if ok else ui.Tone.DANGER)
-                                        ui.label(st.message)
-
-            # Conventional Commit Composer
-            with ui.card(id="lazy_commit_composer", width=ui.FILL, pad=12, gap=8):
-                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                    ui.icon(ui.Icon.GIT_BRANCH, size=16, color=ui.Color.ACCENT)
-                    ui.label("Commit Composer")
-                    ui.spacer()
-                    with ui.id_scope("cm_composer_flags"):
-                        _show_commit_body = ui.checkbox("Body", _show_commit_body)
-                        _commit_amend = ui.checkbox("Amend", _commit_amend)
-
-                with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
-                    _act_idx = ui.select("cm_act_sel", COMMIT_ACTIONS, _act_idx, width=100)
-                    _commit_scope = ui.input("cm_scope_in", _commit_scope, placeholder="scope", width=90)
                     _commit_summary = ui.input(
-                        "cm_summary_in",
+                        "lazy_commit_summary",
                         _commit_summary,
-                        placeholder="concise commit reason...",
+                        placeholder="Write a clear commit summary (e.g. feat: add milestone sync)...",
                         clearable=True,
-                        width=ui.GROW(),
+                        width=ui.FILL,
                     )
-                    if ui.button(
-                        f"Commit ({len(staged_files)})",
-                        icon=ui.Icon.CHECK,
-                        variant=ui.ButtonVariant.PRIMARY,
-                    ):
-                        act = COMMIT_ACTIONS[_act_idx]
-                        scope_part = f"({_commit_scope.strip()})" if _commit_scope.strip() else ""
-                        reason = _commit_summary.strip()
-                        if not reason:
-                            state.notify("Enter a commit summary.", ui.Tone.WARNING)
-                        elif not staged_files and not _commit_amend:
-                            state.notify("Stage at least one file before committing.", ui.Tone.WARNING)
-                        else:
-                            full_subj = f"{act}{scope_part}: {reason}"
-                            ok, msg = git_commit(
-                                repo_path,
-                                full_subj,
-                                body=_commit_body if _show_commit_body else "",
-                                amend=_commit_amend,
-                            )
+                    if _show_commit_body:
+                        _commit_body = ui.textarea(
+                            "lazy_commit_body",
+                            _commit_body,
+                            placeholder="Optional extended commit description...",
+                            width=ui.FILL,
+                            height=68.0,
+                        )
+                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                        _commit_amend = ui.checkbox("Amend previous", _commit_amend)
+                        ui.spacer()
+                        if ui.button(
+                            f"Commit ({len(staged_files)} staged)",
+                            icon=ui.Icon.CHECK,
+                            variant=ui.ButtonVariant.PRIMARY,
+                            disabled=(not staged_files and not _commit_amend) or not _commit_summary.strip(),
+                        ):
+                            ok, msg = git_commit(repo_path, _commit_summary, _commit_body, amend=_commit_amend)
                             if ok:
                                 _commit_summary = ""
                                 _commit_body = ""
                                 _commit_amend = False
-                            state.refresh_git()
-                            state.notify(msg, ui.Tone.SUCCESS if ok else ui.Tone.DANGER)
+                            _run_and_refresh(state, ok, msg)
 
-                if _show_commit_body:
-                    _commit_body = ui.textarea(
-                        "cm_body_area",
-                        _commit_body,
-                        placeholder="Extended commit description / motivation...",
-                        width=ui.FILL,
-                        height=72.0,
-                    )
+            # --- SUBPANE 1: Branches & Tags ---
+            elif _lazy_subpane == 1:
+                with ui.card(width=ui.FILL, height=ui.GROW(), pad=16, gap=12):
+                    ui.heading("Branches & Tags", level=4)
+                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                        _new_branch_name = ui.input(
+                            "lazy_new_branch",
+                            _new_branch_name,
+                            placeholder="new-branch-name",
+                            clearable=True,
+                            width=ui.GROW(),
+                        )
+                        if ui.button("Checkout -b", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.PRIMARY):
+                            ok, msg = git_create_branch(repo_path, _new_branch_name, checkout=True)
+                            if ok:
+                                _new_branch_name = ""
+                            _run_and_refresh(state, ok, msg)
+
+                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                        _new_tag_name = ui.input(
+                            "lazy_new_tag",
+                            _new_tag_name,
+                            placeholder="v1.0.0",
+                            clearable=True,
+                            width=ui.GROW(),
+                        )
+                        if ui.button("Create Tag", icon=ui.Icon.TAG, variant=ui.ButtonVariant.SECONDARY):
+                            ok, msg = git_create_tag(repo_path, _new_tag_name)
+                            if ok:
+                                _new_tag_name = ""
+                            _run_and_refresh(state, ok, msg)
+
+                    ui.separator()
+                    with ui.scroll("lazy_branches_scroll", width=ui.FILL, height=ui.GROW()):
+                        with ui.column(width=ui.FILL, gap=8):
+                            ui.muted("Branches")
+                            for idx, br in enumerate(gs.branches):
+                                with ui.id_scope(f"br_row_{idx}_{br.name}"):
+                                    with ui.card(width=ui.FILL, pad=12, gap=6):
+                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                            ui.badge(
+                                                "HEAD" if br.is_current else ("remote" if br.is_remote else "local"),
+                                                tone=ui.Tone.ACCENT if br.is_current else ui.Tone.NEUTRAL,
+                                            )
+                                            ui.label(br.name)
+                                            ui.spacer()
+                                            ui.code(br.short_sha)
+                                        if br.subject:
+                                            ui.muted(br.subject[:72])
+                                        if not br.is_current:
+                                            with ui.row(gap=8):
+                                                if ui.button("Checkout", variant=ui.ButtonVariant.SECONDARY):
+                                                    ok, msg = git_checkout_branch(repo_path, br.name)
+                                                    _run_and_refresh(state, ok, msg)
+                                                if not br.is_remote:
+                                                    if ui.button("Merge", variant=ui.ButtonVariant.OUTLINE):
+                                                        ok, msg = git_merge_branch(repo_path, br.name)
+                                                        _run_and_refresh(state, ok, msg)
+                                                    if ui.button("", icon=ui.Icon.TRASH, variant=ui.ButtonVariant.GHOST):
+                                                        ok, msg = git_delete_branch(repo_path, br.name)
+                                                        _run_and_refresh(state, ok, msg)
+
+                            if gs.tags:
+                                ui.separator()
+                                ui.muted("Tags")
+                                for tidx, tg in enumerate(gs.tags):
+                                    with ui.id_scope(f"tg_row_{tidx}_{tg.name}"):
+                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                            ui.badge(f"🏷 {tg.name}", tone=ui.Tone.INFO)
+                                            ui.code(tg.short_sha)
+                                            ui.muted(tg.date_iso)
+                                            ui.spacer()
+                                            if ui.button("", icon=ui.Icon.TRASH, variant=ui.ButtonVariant.GHOST):
+                                                ok, msg = git_delete_tag(repo_path, tg.name)
+                                                _run_and_refresh(state, ok, msg)
+
+            # --- SUBPANE 2: Commits Log ---
+            elif _lazy_subpane == 2:
+                with ui.card(width=ui.FILL, height=ui.GROW(), pad=16, gap=10):
+                    ui.heading("Commit History", level=4)
+                    with ui.scroll("lazy_commits_scroll", width=ui.FILL, height=ui.GROW()):
+                        with ui.column(width=ui.FILL, gap=8):
+                            for idx, cm in enumerate(gs.recent_commits[:60]):
+                                is_sel = _diff_kind == "commit" and _diff_sha == cm.full_sha
+                                with ui.id_scope(f"lz_cm_{idx}_{cm.sha}"):
+                                    with ui.card(width=ui.FILL, pad=12, gap=6):
+                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                            ui.code(cm.sha)
+                                            if cm.refs:
+                                                ui.badge(cm.refs[:26], tone=ui.Tone.ACCENT)
+                                            ui.spacer()
+                                            ui.muted(cm.date_iso)
+                                        if ui.button(
+                                            cm.subject[:68],
+                                            variant=ui.ButtonVariant.SECONDARY if is_sel else ui.ButtonVariant.GHOST,
+                                            selected=is_sel,
+                                            width=ui.FILL,
+                                        ):
+                                            _diff_kind = "commit"
+                                            _diff_sha = cm.full_sha
+                                            c_files = git_commit_files(repo_path, cm.full_sha)
+                                            _diff_path = c_files[0][1] if c_files else ""
+                                            _request_repaint()
+                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                            ui.muted(cm.author)
+                                            ui.spacer()
+                                            if ui.button("Cherry-pick", variant=ui.ButtonVariant.GHOST):
+                                                ok, msg = git_cherry_pick(repo_path, cm.full_sha)
+                                                _run_and_refresh(state, ok, msg)
+                                            if ui.button("Revert", variant=ui.ButtonVariant.GHOST):
+                                                ok, msg = git_revert_commit(repo_path, cm.full_sha)
+                                                _run_and_refresh(state, ok, msg)
+
+            # --- SUBPANE 3: Stash Manager ---
+            else:
+                with ui.card(width=ui.FILL, height=ui.GROW(), pad=16, gap=12):
+                    ui.heading("Stash Shelf", level=4)
+                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                        _new_stash_msg = ui.input(
+                            "lazy_stash_msg",
+                            _new_stash_msg,
+                            placeholder="WIP stash note...",
+                            clearable=True,
+                            width=ui.GROW(),
+                        )
+                        _stash_untracked = ui.checkbox("-u", _stash_untracked)
+                        if ui.button("Stash", icon=ui.Icon.ARCHIVE, variant=ui.ButtonVariant.PRIMARY):
+                            ok, msg = git_stash_push(repo_path, _new_stash_msg, include_untracked=_stash_untracked)
+                            if ok:
+                                _new_stash_msg = ""
+                            _run_and_refresh(state, ok, msg)
+
+                    ui.separator()
+                    with ui.scroll("lazy_stash_scroll", width=ui.FILL, height=ui.GROW()):
+                        with ui.column(width=ui.FILL, gap=8):
+                            if not gs.stashes:
+                                ui.muted("No stashes saved in this repository.")
+                            for idx, st in enumerate(gs.stashes):
+                                is_sel = _diff_kind == "stash" and _diff_stash_ref == st.ref
+                                with ui.id_scope(f"st_row_{idx}_{st.ref}"):
+                                    with ui.card(width=ui.FILL, pad=12, gap=6):
+                                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                            ui.badge(st.ref, tone=ui.Tone.INFO)
+                                            if st.branch:
+                                                ui.muted(f"on {st.branch}")
+                                            ui.spacer()
+                                            if ui.button(
+                                                "Inspect",
+                                                variant=ui.ButtonVariant.SECONDARY if is_sel else ui.ButtonVariant.GHOST,
+                                                selected=is_sel,
+                                            ):
+                                                _diff_kind = "stash"
+                                                _diff_stash_ref = st.ref
+                                                _request_repaint()
+                                        ui.label(st.message)
+                                        with ui.row(gap=8):
+                                            if ui.button("Apply", variant=ui.ButtonVariant.SECONDARY):
+                                                ok, msg = git_stash_apply(repo_path, st.ref)
+                                                _run_and_refresh(state, ok, msg)
+                                            if ui.button("Pop", variant=ui.ButtonVariant.OUTLINE):
+                                                ok, msg = git_stash_pop(repo_path, st.ref)
+                                                _run_and_refresh(state, ok, msg)
+                                            if ui.button("Drop", icon=ui.Icon.TRASH, variant=ui.ButtonVariant.GHOST):
+                                                ok, msg = git_stash_drop(repo_path, st.ref)
+                                                _run_and_refresh(state, ok, msg)
 
         sp.next()
 
         # ================= RIGHT PANE: Side-by-Side / Inline Diff Inspector =================
-        with ui.card(id="lazy_diff_card", width=ui.FILL, height=ui.FILL, pad=12, gap=8):
-            old_txt, new_txt, lang = "", "", ""
-            old_title, new_title = "Before", "After"
-            header_title = "Diff Inspector"
+        valid_worktree = {f.path for f in unstaged_files}
+        valid_staged = {f.path for f in staged_files}
+        if _diff_kind == "worktree" and _diff_path not in valid_worktree:
+            _diff_path = ""
+        elif _diff_kind == "staged" and _diff_path not in valid_staged:
+            _diff_path = ""
 
-            if _diff_kind == "staged" and _diff_path:
-                old_txt, new_txt, lang = git_file_diff_pair(repo_path, _diff_path, staged=True)
-                old_title, new_title = f"HEAD:{_diff_path}", f"Index (Staged):{_diff_path}"
-                header_title = f"Staged · {_diff_path}"
-            elif _diff_kind == "worktree" and _diff_path:
-                old_txt, new_txt, lang = git_file_diff_pair(repo_path, _diff_path, staged=False)
-                old_title, new_title = f"Index:{_diff_path}", f"Working Tree:{_diff_path}"
-                header_title = f"Unstaged · {_diff_path}"
+        if _diff_kind in ("worktree", "staged") and not _diff_path:
+            if unstaged_files:
+                _diff_kind = "worktree"
+                _diff_path = unstaged_files[0].path
+            elif staged_files:
+                _diff_kind = "staged"
+                _diff_path = staged_files[0].path
+            elif gs.recent_commits:
+                _diff_kind = "commit"
+                _diff_sha = gs.recent_commits[0].full_sha
+                c_files = git_commit_files(repo_path, _diff_sha)
+                _diff_path = c_files[0][1] if c_files else ""
+
+        with ui.card(width=ui.FILL, height=ui.FILL, pad=16, gap=10):
+            # Build complete selectable file list BEFORE computing diff text so clicks update on the SAME frame!
+            switcher_entries: list[tuple[str, str, str]] = []
+            if _diff_kind in ("worktree", "staged"):
+                for sf in staged_files:
+                    switcher_entries.append(("staged", f"S:{sf.index_status}", sf.path))
+                for uf in unstaged_files:
+                    st_c = "?" if uf.untracked else uf.worktree_status
+                    switcher_entries.append(("worktree", f"U:{st_c}", uf.path))
             elif _diff_kind == "commit" and _diff_sha:
                 c_files = git_commit_files(repo_path, _diff_sha)
-                if c_files and (not _diff_path or _diff_path not in [p for _, p in c_files]):
+                if c_files and (_diff_path not in {p for _, p in c_files}):
                     _diff_path = c_files[0][1]
-                if _diff_path:
-                    old_txt, new_txt, lang = git_commit_file_diff_pair(repo_path, _diff_sha, _diff_path)
-                    old_title, new_title = f"{_diff_sha[:7]}^:{_diff_path}", f"{_diff_sha[:7]}:{_diff_path}"
-                header_title = f"Commit {_diff_sha[:8]} · {_diff_path or 'no files'}"
+                for st_c, fp in c_files:
+                    switcher_entries.append(("commit", st_c, fp))
+
+            # Header row (Mode + Context badge + Split/Inline toggle)
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                ui.icon(ui.Icon.CODE, size=18, color=ui.Color.ACCENT)
+                if _diff_kind == "commit" and _diff_sha:
+                    ui.badge(f"Commit {_diff_sha[:8]}", tone=ui.Tone.ACCENT)
+                elif _diff_kind == "staged":
+                    ui.badge("Staged Diff", tone=ui.Tone.SUCCESS)
+                elif _diff_kind == "stash":
+                    ui.badge(f"Stash {_diff_stash_ref}", tone=ui.Tone.INFO)
+                else:
+                    ui.badge("Working Tree Diff", tone=ui.Tone.WARNING)
+
+                if _diff_path and _diff_kind != "stash":
+                    ui.code(_diff_path)
+
+                ui.spacer()
+
+                mode_idx = 0 if _diff_side_by_side else 1
+                new_mode = ui.segmented(
+                    "lazy_diff_mode_seg",
+                    ["Split", "Inline"],
+                    mode_idx,
+                )
+                _diff_side_by_side = new_mode == 0
+
+            # File Switcher Bar (Prev | Dropdown of ALL files | Next + quick pills)
+            if switcher_entries:
+                picked = _draw_file_switcher_bar(
+                    f"lazy_fsw_{_diff_kind}_{_diff_sha[:8]}",
+                    switcher_entries,
+                    f"{_diff_kind}:{_diff_path}",
+                )
+                if picked is not None:
+                    new_k, _, new_p = picked
+                    _diff_kind = new_k
+                    _diff_path = new_p
+                    _request_repaint()
+
+            # Compute diff pair AFTER file selection so switching files updates immediately!
+            old_txt, new_txt, d_lang = "", "", ""
+            old_lbl, new_lbl = "Before", "After"
+            if _diff_kind == "staged" and _diff_path:
+                old_txt, new_txt, d_lang = git_file_diff_pair(repo_path, _diff_path, staged=True)
+                old_lbl, new_lbl = f"HEAD:{_diff_path}", f"Index:{_diff_path}"
+            elif _diff_kind == "worktree" and _diff_path:
+                old_txt, new_txt, d_lang = git_file_diff_pair(repo_path, _diff_path, staged=False)
+                old_lbl, new_lbl = f"Index:{_diff_path}", f"Worktree:{_diff_path}"
+            elif _diff_kind == "commit" and _diff_sha and _diff_path:
+                old_txt, new_txt, d_lang = git_commit_file_diff_pair(repo_path, _diff_sha, _diff_path)
+                old_lbl, new_lbl = f"{_diff_sha[:7]}^ · {_diff_path}", f"{_diff_sha[:7]} · {_diff_path}"
             elif _diff_kind == "stash" and _diff_stash_ref:
                 old_txt, new_txt = git_stash_diff_pair(repo_path, _diff_stash_ref)
-                old_title, new_title = f"{_diff_stash_ref} Summary", f"{_diff_stash_ref} Patch"
-                header_title = f"Stash · {_diff_stash_ref}"
+                d_lang = "diff"
+                old_lbl, new_lbl = f"{_diff_stash_ref} Summary", f"{_diff_stash_ref} Patch"
 
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                ui.icon(ui.Icon.CODE, size=16, color=ui.Color.ACCENT)
-                ui.heading(header_title, level=4)
-                ui.spacer()
-                _diff_split_mode = ui.segmented("lazy_diff_mode", ["Split", "Inline"], _diff_split_mode)
-
-            if _diff_kind == "commit" and _diff_sha:
-                c_files = git_commit_files(repo_path, _diff_sha)
-                if c_files:
-                    with ui.row(width=ui.FILL, gap=6, wrap=True):
-                        for f_idx, (f_st, f_path) in enumerate(c_files[:12]):
-                            is_f_sel = _diff_path == f_path
-                            with ui.id_scope(f"cm_fchip_{f_idx}"):
-                                if ui.chip(f"{f_st} {f_path}", is_f_sel) and not is_f_sel:
-                                    _diff_path = f_path
-
-            ui.diff_view(
-                "lazygit_diff_view",
-                old_txt,
-                new_txt,
-                mode=ui.DiffMode.SPLIT if _diff_split_mode == 0 else ui.DiffMode.INLINE,
-                language=lang or None,
-                old_title=old_title,
-                new_title=new_title,
-                width=ui.FILL,
-                height=540.0,
-            )
+            if old_txt or new_txt:
+                dv_id = f"lazy_dv_{_diff_kind}_{_diff_sha[:8]}_{_diff_stash_ref}_{_diff_path}"
+                diff_h = max(340.0, vh - (340.0 if len(switcher_entries) > 1 else 290.0))
+                ui.diff_view(
+                    dv_id,
+                    old_txt,
+                    new_txt,
+                    mode=ui.DiffMode.SPLIT if _diff_side_by_side else ui.DiffMode.INLINE,
+                    language=d_lang or None,
+                    old_title=old_lbl,
+                    new_title=new_lbl,
+                    width=ui.FILL,
+                    height=diff_h,
+                )
+            else:
+                with ui.column(
+                    width=ui.FILL,
+                    height=ui.GROW(),
+                    align=ui.Align.CENTER,
+                    justify=ui.Justify.CENTER,
+                    gap=8,
+                ):
+                    ui.icon(ui.Icon.CHECK, size=28, color=ui.Color.SUCCESS)
+                    ui.muted("Select any modified file, commit, or stash to inspect its diff.")
 
     _lazy_split_ratio = sp.ratio
 
 
+# ---------------------------------------------------------------------------
+# TAB 1: Commit Graph + Full-Height Commit Diff Inspector
+# ---------------------------------------------------------------------------
+
 def _draw_commit_graph_tab(state: HibiState, repo_path: str) -> None:
-    global _selected_graph_row, _graph_commit_file_idx, _diff_split_mode, _graph_split_ratio
+    global _cg_split_ratio, _cg_stacked_layout, _cg_selected_idx, _cg_selected_file, _diff_side_by_side
 
     gs = state.git_stats
-    rows = gs.commit_graph_rows
-    if not rows:
-        ui.empty_state("No commit history yet", description="Make your first commit in the LazyGit tab.", icon=ui.Icon.GIT_BRANCH)
+    commits_payload = gs.commit_graph_rows[:120]
+    vh = _viewport_h()
+
+    if not commits_payload or not gs.recent_commits:
+        with ui.card(width=ui.FILL, pad=24):
+            ui.muted("No commits found in repository.")
         return
 
-    if _selected_graph_row < 0 or _selected_graph_row >= len(rows):
-        _selected_graph_row = 0
+    if _cg_selected_idx >= len(gs.recent_commits):
+        _cg_selected_idx = 0
 
-    with ui.split("commit_graph_split", _graph_split_ratio, vertical=True, width=ui.FILL, height=ui.GROW()) as sp:
-        with ui.card(width=ui.FILL, height=ui.FILL, pad=12, gap=8):
+    with ui.split(
+        "commit_graph_split",
+        _cg_split_ratio,
+        vertical=_cg_stacked_layout,
+        min_first=260.0,
+        min_second=340.0,
+        width=ui.FILL,
+        height=ui.GROW(),
+    ) as sp:
+        # Left (or Top): Commit Lane Graph
+        with ui.card(width=ui.FILL, height=ui.FILL, pad=16, gap=10):
             with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                 ui.icon(ui.Icon.GIT_BRANCH, size=18, color=ui.Color.ACCENT)
-                ui.heading("Branch & Merge Lane Graph", level=3)
+                ui.heading("Branch & Merge Lane Graph", level=4)
                 ui.spacer()
-                ui.muted(f"Showing {len(rows)} commits across branches & tags · Click any commit node to inspect diff")
+                lay_idx = 1 if _cg_stacked_layout else 0
+                new_lay = ui.segmented(
+                    "cg_layout_seg",
+                    ["Side-by-Side", "Stacked"],
+                    lay_idx,
+                )
+                _cg_stacked_layout = new_lay == 1
 
-            cg_res = ui.commit_graph(
-                "hibi_real_commit_graph",
-                rows,
+            prev_idx = _cg_selected_idx
+            cg_h = max(220.0, (vh * 0.34) if _cg_stacked_layout else (vh - 245.0))
+            res = ui.commit_graph(
+                "hibi_commit_graph",
+                commits_payload,
+                selected=_cg_selected_idx,
                 width=ui.FILL,
-                height=265.0,
-                selected=_selected_graph_row,
+                height=cg_h,
             )
-            if cg_res.clicked and 0 <= cg_res.selected < len(rows):
-                _selected_graph_row = cg_res.selected
-                _graph_commit_file_idx = 0
+            if res.selected != prev_idx and 0 <= res.selected < len(gs.recent_commits):
+                _cg_selected_idx = res.selected
+                _cg_selected_file = ""
+                _request_repaint()
 
         sp.next()
 
-        sel_cm = rows[_selected_graph_row]
-        full_sha = sel_cm["full_sha"]
-        changed = git_commit_files(repo_path, full_sha)
-        if _graph_commit_file_idx >= len(changed):
-            _graph_commit_file_idx = 0
+        # Right (or Bottom): Spacious Commit Diff Inspector with Full File Switcher
+        sel_cm = gs.recent_commits[_cg_selected_idx]
+        changed = git_commit_files(repo_path, sel_cm.full_sha)
+        valid_paths = {p for _, p in changed}
+        if changed and _cg_selected_file not in valid_paths:
+            _cg_selected_file = changed[0][1]
 
-        with ui.card(width=ui.FILL, height=ui.FILL, pad=12, gap=8):
+        with ui.card(width=ui.FILL, height=ui.FILL, pad=16, gap=10):
             with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                ui.code(sel_cm["hash"])
-                if sel_cm["refs"]:
-                    ui.badge(sel_cm["refs"], tone=ui.Tone.SUCCESS)
-                ui.label(sel_cm["message"])
+                ui.code(sel_cm.sha)
+                if sel_cm.refs:
+                    ui.badge(sel_cm.refs[:28], tone=ui.Tone.ACCENT)
+                ui.label(sel_cm.subject[:56])
                 ui.spacer()
-                ui.muted(f"{sel_cm['author']} · {sel_cm['date']}")
-                _diff_split_mode = ui.segmented("cg_diff_mode", ["Split", "Inline"], _diff_split_mode)
+                mode_idx = 0 if _diff_side_by_side else 1
+                _diff_side_by_side = (
+                    ui.segmented("cg_diff_mode", ["Split", "Inline"], mode_idx) == 0
+                )
+
+            ui.muted(f"Author: {sel_cm.author} · {sel_cm.date_iso} · {len(changed)} file(s) changed")
 
             if changed:
-                with ui.row(width=ui.FILL, gap=6, wrap=True):
-                    for i, (st_ch, fp) in enumerate(changed[:12]):
-                        is_sel_f = i == _graph_commit_file_idx
-                        with ui.id_scope(f"cg_file_{i}"):
-                            if ui.chip(f"{st_ch} {fp}", is_sel_f) and not is_sel_f:
-                                _graph_commit_file_idx = i
+                cg_entries = [("commit", st, fp) for st, fp in changed]
+                picked = _draw_file_switcher_bar(
+                    f"cg_fsw_{sel_cm.sha}",
+                    cg_entries,
+                    f"commit:{_cg_selected_file}",
+                )
+                if picked is not None:
+                    _, _, _cg_selected_file = picked
+                    _request_repaint()
 
-                active_fp = changed[_graph_commit_file_idx][1]
-                old_t, new_t, lang = git_commit_file_diff_pair(repo_path, full_sha, active_fp)
+                old_t, new_t, lang = git_commit_file_diff_pair(repo_path, sel_cm.full_sha, _cg_selected_file)
+                dv_h = max(210.0, (vh * 0.34) if _cg_stacked_layout else (vh - (345.0 if len(changed) > 1 else 305.0)))
                 ui.diff_view(
-                    "cg_commit_diff",
+                    f"cg_dv_{sel_cm.sha}_{_cg_selected_file}",
                     old_t,
                     new_t,
-                    mode=ui.DiffMode.SPLIT if _diff_split_mode == 0 else ui.DiffMode.INLINE,
+                    mode=ui.DiffMode.SPLIT if _diff_side_by_side else ui.DiffMode.INLINE,
                     language=lang or None,
-                    old_title=f"{sel_cm['hash']}^:{active_fp}",
-                    new_title=f"{sel_cm['hash']}:{active_fp}",
+                    old_title=f"{sel_cm.sha}^ · {_cg_selected_file}",
+                    new_title=f"{sel_cm.sha} · {_cg_selected_file}",
                     width=ui.FILL,
-                    height=245.0,
+                    height=dv_h,
                 )
             else:
-                ui.muted("Empty commit (no file tree changes).")
+                ui.muted("No file changes recorded in this commit.")
 
-    _graph_split_ratio = sp.ratio
-
-
-def _draw_node_editor_tab(state: HibiState, project_id: str, repo_path: str) -> None:
-    global _node_view, _new_arch_node_title, _new_arch_node_note
-
-    gs = state.git_stats
-    saved = state.db.get_repo_graph_state(project_id)
-    positions: dict[str, list[float]] = saved.get("positions", {})
-    custom_nodes: list[dict[str, Any]] = saved.get("custom_nodes", [])
-    custom_links: list[list[int]] = saved.get("custom_links", [])
-    positions_dirty = False
-
-    with ui.card(width=ui.FILL, height=ui.GROW(), pad=12, gap=10):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-            ui.icon(ui.Icon.GIT_BRANCH, size=18, color=ui.Color.ACCENT)
-            ui.heading("Interactive Repository Node Editor", level=3)
-            ui.muted("Drag nodes · Connect workflow pins · Pan & zoom")
-            ui.spacer()
-
-            _new_arch_node_title = ui.input(
-                "ne_custom_title",
-                _new_arch_node_title,
-                placeholder="Custom module / milestone node...",
-                width=200,
-            )
-            _new_arch_node_note = ui.input(
-                "ne_custom_note",
-                _new_arch_node_note,
-                placeholder="Note / owner...",
-                width=135,
-            )
-            if ui.button("Add Node", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.SECONDARY):
-                if _new_arch_node_title.strip():
-                    custom_nodes.append(
-                        {
-                            "title": _new_arch_node_title.strip(),
-                            "note": _new_arch_node_note.strip() or "Architecture node",
-                        }
-                    )
-                    saved["custom_nodes"] = custom_nodes
-                    state.db.set_repo_graph_state(project_id, saved)
-                    _new_arch_node_title = ""
-                    _new_arch_node_note = ""
-
-            if ui.button("Reset Layout", icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.GHOST):
-                saved["positions"] = {}
-                positions = {}
-                state.db.set_repo_graph_state(project_id, saved)
-                _node_view = ui.NodeView(x=15.0, y=15.0, zoom=0.88)
-
-        def _pos(nid: int, default_x: float, default_y: float) -> tuple[float, float]:
-            pair = positions.get(str(nid))
-            if isinstance(pair, list) and len(pair) == 2:
-                return float(pair[0]), float(pair[1])
-            return default_x, default_y
-
-        def _track_pos(nid: int, old_x: float, old_y: float, nd: ui.NodeScope) -> None:
-            nonlocal positions_dirty
-            if abs(nd.x - old_x) > 0.5 or abs(nd.y - old_y) > 0.5:
-                positions[str(nid)] = [round(nd.x, 1), round(nd.y, 1)]
-                positions_dirty = True
-
-        links_to_draw: list[tuple[int, int, int]] = []
-        next_link_id = 9000
-
-        with ui.box(width=ui.FILL, height=560.0):
-            with ui.node_editor("hibi_git_node_editor", _node_view, width=ui.FILL, height=560.0) as ed:
-                if ed:
-                    if gs.remote_url:
-                        rx, ry = _pos(100, 24.0, 40.0)
-                        with ed.node(100, rx, ry, "Remote: origin", width=205, icon=ui.Icon.GLOBE) as nd:
-                            with ed.content():
-                                ui.muted(gs.remote_url[:30])
-                            ed.output(1001, "fetch / push")
-                        _track_pos(100, rx, ry, nd)
-
-                    top_commits = gs.recent_commits[:5]
-                    sha_to_idx = {c.full_sha: i for i, c in enumerate(top_commits)}
-                    for i, cm in enumerate(top_commits):
-                        nid = 400 + i
-                        col_idx = len(top_commits) - 1 - i
-                        default_x = 40.0 + col_idx * 235.0
-                        default_y = 225.0 + (i % 2) * 85.0
-                        nx, ny = _pos(nid, default_x, default_y)
-                        in_pin = 4000 + i * 2
-                        out_pin = 4000 + i * 2 + 1
-                        with ed.node(nid, nx, ny, f"[{cm.sha[:7]}] {cm.action}", width=205, icon=ui.Icon.GIT_BRANCH) as nd:
-                            ed.input(in_pin, "parent")
-                            with ed.content():
-                                ui.label(cm.subject[:25])
-                                ui.muted(f"{cm.author[:15]} · {cm.date_iso}")
-                            ed.output(out_pin, "tree / child")
-                        _track_pos(nid, nx, ny, nd)
-
-                        for p_sha in cm.parents[:2]:
-                            if p_sha in sha_to_idx:
-                                p_idx = sha_to_idx[p_sha]
-                                parent_out_pin = 4000 + p_idx * 2 + 1
-                                links_to_draw.append((next_link_id, parent_out_pin, in_pin))
-                                next_link_id += 1
-
-                    local_branches = [b for b in gs.branches if not b.is_remote][:4]
-                    for i, br in enumerate(local_branches):
-                        nid = 200 + i
-                        bx, by = _pos(nid, 260.0 + i * 225.0, 36.0)
-                        in_pin = 2000 + i * 2
-                        out_pin = 2000 + i * 2 + 1
-                        title_lbl = f"{'★ ' if br.is_current else ''}Branch: {br.name}"
-                        with ed.node(nid, bx, by, title_lbl, width=195, icon=ui.Icon.GIT_BRANCH) as nd:
-                            ed.input(in_pin, "tip commit")
-                            with ed.content():
-                                ui.muted(f"HEAD {br.short_sha} {br.track}")
-                            ed.output(out_pin, "worktree")
-                        _track_pos(nid, bx, by, nd)
-
-                        if gs.remote_url and br.upstream:
-                            links_to_draw.append((next_link_id, 1001, in_pin))
-                            next_link_id += 1
-
-                        for c_i, cm in enumerate(top_commits):
-                            if cm.sha.startswith(br.short_sha) or br.short_sha.startswith(cm.sha):
-                                links_to_draw.append((next_link_id, 4000 + c_i * 2 + 1, in_pin))
-                                next_link_id += 1
-                                break
-
-                    wx, wy = _pos(500, 260.0 + max(1, len(local_branches)) * 225.0, 50.0)
-                    staged_cnt = sum(1 for f in gs.status_files if f.staged)
-                    dirty_cnt = sum(1 for f in gs.status_files if f.has_unstaged)
-                    with ed.node(500, wx, wy, "Working Tree & Index", width=210, icon=ui.Icon.FOLDER) as nd:
-                        ed.input(5000, "checked out")
-                        with ed.content():
-                            ui.muted(f"{staged_cnt} staged · {dirty_cnt} modified")
-                            for sf in gs.status_files[:4]:
-                                ui.muted(f"{sf.status} {sf.path[:24]}")
-                        ed.output(5001, "next commit")
-                    _track_pos(500, wx, wy, nd)
-
-                    for i, br in enumerate(local_branches):
-                        if br.is_current:
-                            links_to_draw.append((next_link_id, 2000 + i * 2 + 1, 5000))
-                            next_link_id += 1
-
-                    for i, cnode in enumerate(custom_nodes):
-                        nid = 600 + i
-                        cx, cy = _pos(nid, 50.0 + i * 225.0, 410.0)
-                        in_pin = 6000 + i * 2
-                        out_pin = 6000 + i * 2 + 1
-                        with ed.node(nid, cx, cy, cnode.get("title", "Node"), width=200, icon=ui.Icon.LAYERS) as nd:
-                            ed.input(in_pin, "depends on")
-                            with ed.content():
-                                ui.muted(cnode.get("note", ""))
-                            ed.output(out_pin, "triggers")
-                        _track_pos(nid, cx, cy, nd)
-
-                    for lid, src_p, dst_p in links_to_draw:
-                        ed.link(lid, src_p, dst_p)
-                    for idx, pair in enumerate(custom_links):
-                        if len(pair) == 2:
-                            ed.link(12000 + idx, int(pair[0]), int(pair[1]))
-
-            _node_view = ed.view
-            ui.canvas_controls("git_ne_controls", _node_view)
-
-        if ed.created_links:
-            for from_pin, to_pin in ed.created_links:
-                pair = [from_pin, to_pin]
-                if pair not in custom_links:
-                    custom_links.append(pair)
-                    positions_dirty = True
-
-        if ed.removed_links:
-            for rem_id in ed.removed_links:
-                if rem_id >= 12000:
-                    del_idx = rem_id - 12000
-                    if 0 <= del_idx < len(custom_links):
-                        custom_links.pop(del_idx)
-                        positions_dirty = True
-
-        if positions_dirty:
-            saved["positions"] = positions
-            saved["custom_links"] = custom_links
-            state.db.set_repo_graph_state(project_id, saved)
+    _cg_split_ratio = sp.ratio
 
 
-def _draw_flow_dag_tab(state: HibiState) -> None:
-    global _dag_top_down, _dag_selected
+# ---------------------------------------------------------------------------
+# TAB 2: Forward Chronological Flow Graph (DAG)
+# ---------------------------------------------------------------------------
+
+def _draw_flow_dag_tab(state: HibiState, _repo_path: str) -> None:
+    global _dag_selected_node, _dag_top_down
 
     gs = state.git_stats
+    vh = _viewport_h()
     nodes: list[dict[str, Any]] = []
-    edges: list[dict[str, int]] = []
+    edges: list[dict[str, Any]] = []
+    node_details: list[tuple[str, str, str]] = []
 
-    remote_idx = -1
-    if gs.remote_url:
-        remote_idx = len(nodes)
-        nodes.append({"label": "origin", "detail": gs.remote_url[:28], "tone": ui.Tone.INFO})
-
-    branch_indices: dict[str, int] = {}
-    for br in [b for b in gs.branches if not b.is_remote][:4]:
-        b_idx = len(nodes)
-        branch_indices[br.short_sha] = b_idx
-        nodes.append(
-            {
-                "label": f"⎇ {br.name}",
-                "detail": "HEAD" if br.is_current else br.short_sha,
-                "tone": ui.Tone.SUCCESS if br.is_current else ui.Tone.ACCENT,
-            }
-        )
-        if remote_idx >= 0 and br.upstream:
-            edges.append({"from": remote_idx, "to": b_idx})
-
+    # 1) Commits ordered OLDEST -> NEWEST so arrows flow forward chronologically:
+    #    initial commit ──▶ child commit ──▶ HEAD commit ──▶ Branch ──▶ Working Tree!
+    chronological_commits = list(reversed(gs.recent_commits[:10]))
     commit_node_map: dict[str, int] = {}
-    top_cm = gs.recent_commits[:8]
-    for cm in top_cm:
+
+    for cm in chronological_commits:
         c_idx = len(nodes)
         commit_node_map[cm.full_sha] = c_idx
-        nodes.append(
-            {
-                "label": f"{cm.sha[:7]} · {cm.action}",
-                "detail": cm.subject[:26],
-                "tone": ui.Tone.ACCENT,
-            }
-        )
-        for b_sha, b_node in branch_indices.items():
-            if cm.sha.startswith(b_sha) or b_sha.startswith(cm.sha):
-                edges.append({"from": b_node, "to": c_idx})
+        is_root = len(cm.parents) == 0
+        is_head = bool(gs.recent_commits and cm.full_sha == gs.recent_commits[0].full_sha)
+        tone = ui.Tone.INFO if is_root else (ui.Tone.ACCENT if is_head else ui.Tone.NEUTRAL)
+        nodes.append({"label": f"{cm.sha} · {cm.subject[:24]}", "tone": int(tone)})
+        role = "Root / Initial Commit" if is_root else ("HEAD Commit" if is_head else "Commit")
+        node_details.append((f"{cm.sha} — {cm.subject}", role, f"Author: {cm.author} · {cm.date_iso}"))
 
-    for cm in top_cm:
-        src_c = commit_node_map[cm.full_sha]
-        for p_sha in cm.parents[:2]:
+    # Forward parent -> child edges (e.g. initial commit points AT the commits that came next!)
+    for cm in chronological_commits:
+        child_idx = commit_node_map[cm.full_sha]
+        for p_sha in cm.parents:
             if p_sha in commit_node_map:
-                edges.append({"from": src_c, "to": commit_node_map[p_sha]})
+                edges.append({"from": commit_node_map[p_sha], "to": child_idx})
 
-    for sf in gs.status_files[:5]:
-        f_idx = len(nodes)
-        nodes.append(
-            {
-                "label": sf.path.split("/")[-1],
-                "detail": f"Status: {sf.status}",
-                "tone": ui.Tone.WARNING if sf.has_unstaged else ui.Tone.SUCCESS,
-            }
+    # 2) Local Branches (Tip Commit ──▶ Branch)
+    local_branches = [b for b in gs.branches if not b.is_remote][:6]
+    head_branch_idx: Optional[int] = None
+    branch_indices: list[tuple[int, Any]] = []
+
+    for br in local_branches:
+        b_idx = len(nodes)
+        branch_indices.append((b_idx, br))
+        tone = ui.Tone.SUCCESS if br.is_current else ui.Tone.ACCENT
+        prefix = "★ " if br.is_current else "⎇ "
+        nodes.append({"label": f"{prefix}{br.name}", "tone": int(tone)})
+        node_details.append(
+            (
+                f"Branch: {br.name}",
+                "Current HEAD Branch" if br.is_current else "Local Branch",
+                f"Tip: {br.short_sha} · {br.subject[:60]}",
+            )
         )
-        if top_cm:
-            edges.append({"from": f_idx, "to": commit_node_map[top_cm[0].full_sha]})
+        if br.is_current:
+            head_branch_idx = b_idx
 
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=14):
-        with ui.card(width=ui.GROW(), height=ui.FILL, pad=14, gap=10):
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+        matched_cm_idx: Optional[int] = None
+        for full_sha, cm_idx in commit_node_map.items():
+            if full_sha.startswith(br.short_sha) or br.short_sha.startswith(full_sha[:7]):
+                matched_cm_idx = cm_idx
+                break
+        if matched_cm_idx is None and br.is_current and gs.recent_commits:
+            matched_cm_idx = commit_node_map.get(gs.recent_commits[0].full_sha)
+        if matched_cm_idx is not None:
+            edges.append({"from": matched_cm_idx, "to": b_idx})
+
+    # 3) Remote Upstream Node (Tracked Branch ──▶ Remote: origin)
+    if gs.remote_url:
+        remote_idx = len(nodes)
+        nodes.append({"label": "☁ Remote: origin", "tone": int(ui.Tone.INFO)})
+        node_details.append(("Remote: origin", "Upstream Remote", gs.remote_url))
+        for b_idx, br in branch_indices:
+            if br.upstream or br.is_current:
+                edges.append({"from": b_idx, "to": remote_idx})
+
+    # 4) Dirty / Staged Working Tree Changes (HEAD Branch ──▶ Next Uncommitted Changes)
+    anchor_idx = head_branch_idx
+    if anchor_idx is None and gs.recent_commits:
+        anchor_idx = commit_node_map.get(gs.recent_commits[0].full_sha)
+
+    for f in gs.status_files[:6]:
+        f_idx = len(nodes)
+        tone = ui.Tone.SUCCESS if f.staged else ui.Tone.WARNING
+        tag = "Staged" if f.staged else "Modified"
+        nodes.append({"label": f"✎ {Path(f.path).name}", "tone": int(tone)})
+        node_details.append((f.path, f"{tag} in Working Tree", "Uncommitted change flowing from HEAD"))
+        if anchor_idx is not None:
+            edges.append({"from": anchor_idx, "to": f_idx})
+
+    with ui.row(width=ui.FILL, height=ui.GROW(), gap=18):
+        with ui.card(width=ui.GROW(), height=ui.FILL, pad=20, gap=12):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
                 ui.icon(ui.Icon.GIT_BRANCH, size=18, color=ui.Color.ACCENT)
-                ui.heading("Repository Topology Graph (DAG)", level=3)
+                with ui.column(gap=2):
+                    ui.heading("Chronological Repository Flow Graph (DAG)", level=3)
+                    ui.muted("Arrows flow forward in time: Initial Commit → Subsequent Commits → Branches → Working Tree.")
                 ui.spacer()
-                with ui.id_scope("dag_td_scope"):
-                    _dag_top_down = ui.checkbox("Top-Down Layout", _dag_top_down)
+                dir_idx = 0 if _dag_top_down else 1
+                _dag_top_down = (
+                    ui.segmented("dag_dir_seg", ["Top → Down", "Left → Right"], dir_idx) == 0
+                )
 
             if nodes:
-                g_res = ui.graph_view(
+                if _dag_selected_node >= len(nodes):
+                    _dag_selected_node = 0
+                gres = ui.graph_view(
                     "hibi_repo_dag",
                     nodes,
                     edges,
+                    selected=_dag_selected_node,
                     width=ui.FILL,
-                    height=520.0,
+                    height=max(360.0, vh - 260.0),
                     top_down=_dag_top_down,
-                    selected=_dag_selected,
                 )
-                if g_res.clicked:
-                    _dag_selected = g_res.selected
+                _dag_selected_node = gres.selected
             else:
                 ui.muted("No graph nodes available.")
 
-        with ui.card(width=305, height=ui.FILL, pad=14, gap=10):
-            ui.heading("Action Distribution", level=3)
-            if gs.action_counts:
-                vals = [float(v) for v in list(gs.action_counts.values())[:6]]
-                lbls = list(gs.action_counts.keys())[:6]
-                ui.donut_chart("git_act_donut", vals, lbls, width=260, height=210.0, format="%.0f")
-                items = [ui.VizItem(label=k, value=float(v)) for k, v in list(gs.action_counts.items())[:6]]
-                ui.bar_list("git_act_barlist", items, width=ui.FILL, format="%.0f")
-            else:
-                ui.muted("No commits analyzed yet.")
+        with ui.column(width=330, height=ui.FILL, gap=16):
+            if nodes and 0 <= _dag_selected_node < len(node_details):
+                n_title, n_role, n_meta = node_details[_dag_selected_node]
+                with ui.card(width=ui.FILL, pad=18, gap=8):
+                    ui.badge(n_role, tone=ui.Tone.ACCENT)
+                    ui.heading(n_title[:48], level=4)
+                    ui.muted(n_meta)
 
+            with ui.card(width=ui.FILL, height=ui.GROW(), pad=18, gap=12):
+                ui.heading("Commit Type Breakdown", level=4)
+                if gs.action_counts:
+                    vals = [float(v) for v in list(gs.action_counts.values())[:6]]
+                    lbls = list(gs.action_counts.keys())[:6]
+                    ui.donut_chart("git_act_donut", vals, lbls, width=280, height=190.0, format="%.0f")
+                    items = [ui.VizItem(label=k, value=float(v)) for k, v in list(gs.action_counts.items())[:6]]
+                    ui.bar_list("git_act_barlist", items, width=ui.FILL, format="%.0f")
+                else:
+                    ui.muted("No commits analyzed yet.")
+
+
+# ---------------------------------------------------------------------------
+# TAB 3: Git Blame Inspector + Interactive Git Console
+# ---------------------------------------------------------------------------
 
 def _draw_blame_and_console_tab(state: HibiState, project_id: str, repo_path: str) -> None:
     global _blame_file_idx
 
     gs = state.git_stats
+    vh = _viewport_h()
     term = _ensure_terminal(repo_path, project_id)
 
-    with ui.column(width=ui.FILL, height=ui.GROW(), gap=12):
-        with ui.card(width=ui.FILL, pad=12, gap=8):
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                ui.icon(ui.Icon.CODE, size=16, color=ui.Color.ACCENT)
+    with ui.column(width=ui.FILL, height=ui.GROW(), gap=16):
+        with ui.card(width=ui.FILL, height=ui.GROW(), pad=16, gap=10):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                ui.icon(ui.Icon.CODE, size=18, color=ui.Color.ACCENT)
                 ui.heading("Git Blame Inspector", level=4)
                 if gs.tracked_files:
                     if _blame_file_idx >= len(gs.tracked_files):
@@ -949,20 +1012,23 @@ def _draw_blame_and_console_tab(state: HibiState, project_id: str, repo_path: st
                         "git_blame_file_cb",
                         gs.tracked_files,
                         _blame_file_idx,
-                        width=360,
+                        width=400,
                     )
+                ui.spacer()
+                if gs.tracked_files:
+                    ui.muted(f"{len(gs.tracked_files)} tracked files")
 
             if gs.tracked_files:
                 target_file = gs.tracked_files[_blame_file_idx]
                 b_lines, b_lc, b_commits, b_lang, now_ts = git_file_blame(repo_path, target_file)
                 if b_lines and b_commits:
                     ui.blame(
-                        "hibi_git_blame",
+                        f"hibi_git_blame_{target_file}",
                         b_lines,
                         b_lc,
                         b_commits,
                         width=ui.FILL,
-                        height=300.0,
+                        height=max(260.0, vh - 495.0),
                         lang=b_lang or "",
                         now=now_ts,
                     )
@@ -971,24 +1037,28 @@ def _draw_blame_and_console_tab(state: HibiState, project_id: str, repo_path: st
             else:
                 ui.muted("No tracked files in repository yet.")
 
-        with ui.card(width=ui.FILL, pad=10, gap=6):
+        with ui.card(width=ui.FILL, pad=16, gap=10):
             with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                ui.icon(ui.Icon.TERMINAL, size=16, color=ui.Color.ACCENT)
+                ui.icon(ui.Icon.TERMINAL, size=18, color=ui.Color.ACCENT)
                 ui.heading("Git Command Console", level=4)
                 ui.spacer()
                 with ui.id_scope("git_term_quick"):
-                    if ui.button("git status -sb", variant=ui.ButtonVariant.GHOST):
+                    if ui.button("status -sb", variant=ui.ButtonVariant.GHOST):
                         term.write("\x1b[1;32m$ git status -sb\x1b[0m\n")
                         _, out = git_run_subcommand(repo_path, "status -sb")
                         term.write(out + "\n")
-                    if ui.button("git branch -vv", variant=ui.ButtonVariant.GHOST):
+                    if ui.button("log --oneline -8", variant=ui.ButtonVariant.GHOST):
+                        term.write("\x1b[1;32m$ git log --oneline -8\x1b[0m\n")
+                        _, out = git_run_subcommand(repo_path, "log --oneline -8")
+                        term.write(out + "\n")
+                    if ui.button("branch -vv", variant=ui.ButtonVariant.GHOST):
                         term.write("\x1b[1;32m$ git branch -vv\x1b[0m\n")
                         _, out = git_run_subcommand(repo_path, "branch -vv")
                         term.write(out + "\n")
                     if ui.button("Clear", variant=ui.ButtonVariant.GHOST):
                         term.clear()
 
-            t_res = ui.terminal("hibi_git_term", term, width=ui.FILL, height=195.0, prompt="git> ")
+            t_res = ui.terminal("hibi_git_term", term, width=ui.FILL, height=190.0, prompt="git> ")
             if t_res.command and t_res.command.strip():
                 cmd = t_res.command.strip()
                 term.write(f"\x1b[1;32m$ git {cmd.removeprefix('git ').strip()}\x1b[0m\n")

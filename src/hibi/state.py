@@ -74,7 +74,7 @@ class HibiState:
 
     # Sub-view navigation targets (addressable from Command Palette)
     tasks_tab: int = 0           # 0=Todo, 1=Kanban, 2=Gantt, 3=Calendar
-    git_tab: int = 0             # 0=LazyGit, 1=Commit Graph, 2=Node Editor, 3=Flow Graph, 4=Blame & Console
+    git_tab: int = 0             # 0=LazyGit, 1=Commit Graph, 2=Flow Graph (DAG), 3=Blame & Console
     notes_mode: int = 1          # 0=Editor, 1=Split, 2=Reader
     selected_note_id: str = ""
     selected_task_id: str = ""

@@ -42,12 +42,12 @@ def draw_startup(state: HibiState) -> None:
     with ui.scroll("startup_scroll", width=ui.FILL, height=ui.FILL):
         with ui.column(
             width=ui.FILL,
-            pad=36,
-            gap=22,
+            pad=44,
+            gap=28,
             align=ui.Align.CENTER,
             direction=state.direction,
         ):
-            with ui.row(width=760, align=ui.Align.CENTER, gap=10, direction=state.direction):
+            with ui.row(width=920, align=ui.Align.CENTER, gap=14, direction=state.direction):
                 with ui.column(gap=4, width=ui.GROW()):
                     ui.heading(tr(state, "app_title"), level=1)
                     ui.muted(tr(state, "app_subtitle"))
@@ -65,7 +65,7 @@ def draw_startup(state: HibiState) -> None:
                         state.set_theme("light" if is_dark else "dark")
 
             # Add New Project Card (with Git Link Prefix!)
-            with ui.card(id="startup_add_card", width=760, pad=22, gap=14):
+            with ui.card(id="startup_add_card", width=920, pad=26, gap=18):
                 with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                     ui.icon(ui.Icon.FOLDER_OPEN, size=18, color=ui.Color.ACCENT)
                     ui.heading(tr(state, "add_project"), level=3)
@@ -163,7 +163,7 @@ def draw_startup(state: HibiState) -> None:
                             state.current_view = "dashboard"
 
             # Existing Projects List
-            with ui.column(width=760, gap=10):
+            with ui.column(width=920, gap=14):
                 with ui.row(width=ui.FILL, align=ui.Align.CENTER):
                     ui.heading(tr(state, "your_projects"), level=3)
                     ui.spacer()

@@ -77,6 +77,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "Git Workbench",
         "nav_notes": "Notes Studio",
         "nav_settings": "Settings",
+        "lazygit": "LazyGit Workbench",
+        "commit_graph": "Commit Graph",
+        "flow_dag": "Flow Graph (DAG)",
+        "blame_console": "Blame & Console",
         "work_time": "Work Time",
         "start_work": "Start Work Time",
         "pause": "Pause",
@@ -161,6 +165,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "میزکار گیت",
         "nav_notes": "استودیو یادداشت",
         "nav_settings": "تنظیمات",
+        "lazygit": "میزکار LazyGit",
+        "commit_graph": "گراف کامیت‌ها",
+        "flow_dag": "نمودار جریان (DAG)",
+        "blame_console": "Blame و کنسول",
         "work_time": "زمان کار",
         "start_work": "شروع زمان کار",
         "pause": "توقف موقت",
@@ -253,19 +261,38 @@ import weakref
 
 
 class LocaleFontManager:
-    """Initializes RTL fallback fonts once per UI instance and syncs localized calendar strings."""
+    """Initializes RTL fallback fonts once per UI instance and caches font/shaping discovery once per process."""
 
     def __init__(self) -> None:
         self._applied_lang: "weakref.WeakKeyDictionary[ui.UI, str]" = weakref.WeakKeyDictionary()
+        self._rtl_font_checked: bool = False
+        self._rtl_font_path: Any = None
+        self._shaping_supported: bool = False
+
+    def _ensure_font_info(self) -> None:
+        if not self._rtl_font_checked:
+            self._rtl_font_checked = True
+            self._rtl_font_path = fonts.find_rtl_font()
+            self._shaping_supported = bool(fonts.supports_text_shaping())
+
+    @property
+    def rtl_font_name(self) -> str:
+        self._ensure_font_info()
+        return self._rtl_font_path.name if self._rtl_font_path is not None else "System default"
+
+    @property
+    def shaping_supported(self) -> bool:
+        self._ensure_font_info()
+        return self._shaping_supported
 
     def sync(self, ctx: ui.UI, language: str) -> None:
         if not ctx.raw_handle:
             return
+        self._ensure_font_info()
         if ctx not in self._applied_lang:
-            rtl_font = fonts.find_rtl_font()
-            if rtl_font is not None:
+            if self._rtl_font_path is not None:
                 try:
-                    fid = ctx.font_load_file(rtl_font)
+                    fid = ctx.font_load_file(self._rtl_font_path)
                     # Attach RTL glyph shaping fallback to default BODY (0), MEDIUM (1), DISPLAY (2) fonts
                     for base_fid in (0, 1, 2):
                         ctx.font_add_fallback(base_fid, fid)

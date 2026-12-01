@@ -359,7 +359,23 @@ def inspect_repo(repo_path: str) -> GitStats:
     ls_out = _git_out(rp, ["ls-files"])
     stats.tracked_files = [ln.strip() for ln in ls_out.splitlines() if ln.strip()][:300]
 
+    invalidate_git_cache()
     return stats
+
+
+_GIT_CACHE: dict[tuple[Any, ...], Any] = {}
+_RENAME_MAP: dict[tuple[str, str, str], str] = {}
+_GIT_GEN: int = 0
+
+
+def invalidate_git_cache() -> None:
+    global _GIT_GEN
+    _GIT_GEN += 1
+    if len(_GIT_CACHE) > 256:
+        _GIT_CACHE.clear()
+        _RENAME_MAP.clear()
+    else:
+        _GIT_CACHE.clear()
 
 
 def _branch_exists_local(repo_path: str, name: str) -> bool:
@@ -371,6 +387,7 @@ def _branch_exists_local(repo_path: str, name: str) -> bool:
 
 def git_stage_file(repo_path: str, file_path: str) -> tuple[bool, str]:
     code, _, err = _run_git(repo_path, ["add", "--", file_path])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or f"Staged {file_path}")
 
 
@@ -381,11 +398,13 @@ def git_unstage_file(repo_path: str, file_path: str) -> tuple[bool, str]:
             code, _, err = _run_git(repo_path, ["reset", "HEAD", "--", file_path])
     else:
         code, _, err = _run_git(repo_path, ["rm", "--cached", "-f", "--", file_path])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or f"Unstaged {file_path}")
 
 
 def git_stage_all(repo_path: str) -> tuple[bool, str]:
     code, _, err = _run_git(repo_path, ["add", "-A"])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or "Staged all changes")
 
 
@@ -394,6 +413,7 @@ def git_unstage_all(repo_path: str) -> tuple[bool, str]:
         code, _, err = _run_git(repo_path, ["reset", "HEAD"])
     else:
         code, _, err = _run_git(repo_path, ["rm", "-r", "--cached", "."])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or "Unstaged all files")
 
 
@@ -404,8 +424,10 @@ def git_discard_file(repo_path: str, file_path: str, untracked: bool = False) ->
         if not str(target).startswith(str(repo_root)):
             return False, "Refusing path outside repository"
         code, _, err = _run_git(repo_path, ["clean", "-fd", "--", file_path])
+        invalidate_git_cache()
         return (code == 0), (err.strip() or f"Removed untracked {file_path}")
     code, _, err = _run_git(repo_path, ["checkout", "--", file_path])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or f"Discarded unstaged changes in {file_path}")
 
 
@@ -426,18 +448,36 @@ def _read_worktree_file(repo_path: str, rel_path: str, max_chars: int = 120_000)
         return ""
 
 
+def _worktree_stat_sig(repo_path: str, rel_path: str) -> tuple[int, int]:
+    fpath = Path(repo_path) / rel_path
+    try:
+        st = fpath.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (-1, -1)
+
+
 def git_file_diff_pair(repo_path: str, file_path: str, staged: bool = False) -> tuple[str, str, str]:
-    """Return (old_text, new_text, lang) for ``ui.diff_view``."""
+    """Return (old_text, new_text, lang) for ``ui.diff_view`` with zero-subprocess frame caching."""
+    wt_sig = (0, 0) if staged else _worktree_stat_sig(repo_path, file_path)
+    ck = ("file_diff", _GIT_GEN, repo_path, file_path, bool(staged), wt_sig)
+    if ck in _GIT_CACHE:
+        return _GIT_CACHE[ck]
+
     lang = detect_lang(file_path)
     if staged:
         old_txt = _read_git_blob(repo_path, f"HEAD:{file_path}") if _has_head(repo_path) else ""
         new_txt = _read_git_blob(repo_path, f":{file_path}")
-        return old_txt, new_txt, lang
+        res = (old_txt, new_txt, lang)
+        _GIT_CACHE[ck] = res
+        return res
     old_txt = _read_git_blob(repo_path, f":{file_path}")
     if not old_txt and _has_head(repo_path):
         old_txt = _read_git_blob(repo_path, f"HEAD:{file_path}")
     new_txt = _read_worktree_file(repo_path, file_path)
-    return old_txt, new_txt, lang
+    res = (old_txt, new_txt, lang)
+    _GIT_CACHE[ck] = res
+    return res
 
 
 # --- Commit & History Operations ---
@@ -449,41 +489,73 @@ def git_commit(repo_path: str, message: str, body: str = "", amend: bool = False
     if amend:
         args.append("--amend")
     code, out, err = _run_git(repo_path, args, timeout=15.0)
+    invalidate_git_cache()
     msg = (out.strip() or err.strip() or "Commit finished").splitlines()[-1]
     return (code == 0), msg
 
 
 def git_undo_last_commit(repo_path: str) -> tuple[bool, str]:
     code, out, err = _run_git(repo_path, ["reset", "--soft", "HEAD~1"])
+    invalidate_git_cache()
     return (code == 0), (err.strip() or out.strip() or "Soft-reset HEAD~1 (changes kept staged)")
 
 
 def git_cherry_pick(repo_path: str, sha: str) -> tuple[bool, str]:
     code, out, err = _run_git(repo_path, ["cherry-pick", sha])
+    invalidate_git_cache()
     return (code == 0), (out.strip() or err.strip() or f"Cherry-picked {sha[:8]}")
 
 
 def git_revert_commit(repo_path: str, sha: str) -> tuple[bool, str]:
     code, out, err = _run_git(repo_path, ["revert", "--no-edit", sha])
+    invalidate_git_cache()
     return (code == 0), (out.strip() or err.strip() or f"Reverted {sha[:8]}")
 
 
 def git_commit_files(repo_path: str, sha: str) -> list[tuple[str, str]]:
-    out = _git_out(repo_path, ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", sha])
+    if not sha:
+        return []
+    ck = ("commit_files", repo_path, sha)
+    if ck in _GIT_CACHE:
+        return list(_GIT_CACHE[ck])
+
+    out = _git_out(
+        repo_path,
+        ["diff-tree", "-m", "--first-parent", "--no-commit-id", "--name-status", "-r", "--root", sha],
+    )
     files: list[tuple[str, str]] = []
+    seen: set[str] = set()
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
-            files.append((parts[0].strip(), parts[-1].strip()))
-    return files
+            st = parts[0].strip()
+            new_p = parts[-1].strip()
+            if st.startswith("R") and len(parts) >= 3:
+                _RENAME_MAP[(repo_path, sha, new_p)] = parts[1].strip()
+            if new_p and new_p not in seen:
+                seen.add(new_p)
+                files.append((st, new_p))
+    _GIT_CACHE[ck] = files
+    return list(files)
 
 
 def git_commit_file_diff_pair(repo_path: str, sha: str, file_path: str) -> tuple[str, str, str]:
+    if not sha or not file_path:
+        return "", "", detect_lang(file_path)
+    ck = ("commit_diff", repo_path, sha, file_path)
+    if ck in _GIT_CACHE:
+        return _GIT_CACHE[ck]
+
+    # Ensure rename mapping is populated for this commit
+    git_commit_files(repo_path, sha)
+    old_path = _RENAME_MAP.get((repo_path, sha, file_path), file_path)
     lang = detect_lang(file_path)
     parent_ok, _, _ = _run_git(repo_path, ["rev-parse", "--verify", f"{sha}^"])
-    old_txt = _read_git_blob(repo_path, f"{sha}^:{file_path}") if parent_ok == 0 else ""
+    old_txt = _read_git_blob(repo_path, f"{sha}^:{old_path}") if parent_ok == 0 else ""
     new_txt = _read_git_blob(repo_path, f"{sha}:{file_path}")
-    return old_txt, new_txt, lang
+    res = (old_txt, new_txt, lang)
+    _GIT_CACHE[ck] = res
+    return res
 
 
 # --- Branch & Tag Operations ---
@@ -563,9 +635,14 @@ def git_stash_drop(repo_path: str, stash_ref: str) -> tuple[bool, str]:
 
 
 def git_stash_diff_pair(repo_path: str, stash_ref: str) -> tuple[str, str]:
+    ck = ("stash_diff", _GIT_GEN, repo_path, stash_ref)
+    if ck in _GIT_CACHE:
+        return _GIT_CACHE[ck]
     stat_txt = _git_out(repo_path, ["stash", "show", stash_ref])
     patch_txt = _git_out(repo_path, ["stash", "show", "-p", stash_ref])
-    return stat_txt, patch_txt[:120_000]
+    res = (stat_txt, patch_txt[:120_000])
+    _GIT_CACHE[ck] = res
+    return res
 
 
 # --- Remote Operations ---
@@ -590,12 +667,19 @@ def git_pull(repo_path: str) -> tuple[bool, str]:
 # --- Blame & Terminal ---
 
 def git_file_blame(repo_path: str, file_path: str, max_lines: int = 500) -> tuple[list[str], list[int], list[dict[str, Any]], str, int]:
-    """Parse ``git blame --line-porcelain`` for ``ui.blame``."""
+    """Parse ``git blame --line-porcelain`` for ``ui.blame`` with frame caching."""
+    wt_sig = _worktree_stat_sig(repo_path, file_path)
+    ck = ("blame", _GIT_GEN, repo_path, file_path, max_lines, wt_sig)
+    if ck in _GIT_CACHE:
+        return _GIT_CACHE[ck]
+
     lang = detect_lang(file_path)
     now_ts = int(time.time())
     code, out, _ = _run_git(repo_path, ["blame", "--line-porcelain", "--", file_path], timeout=12.0)
     if code != 0 or not out:
-        return [], [], [], lang, now_ts
+        empty_res = ([], [], [], lang, now_ts)
+        _GIT_CACHE[ck] = empty_res
+        return empty_res
 
     lines: list[str] = []
     line_commit: list[int] = []
@@ -641,7 +725,9 @@ def git_file_blame(repo_path: str, file_path: str, max_lines: int = 500) -> tupl
             elif head == "summary" and len(parts) > 1:
                 meta[cur_sha]["summary"] = parts[1]
 
-    return lines, line_commit, commits, lang, now_ts
+    res = (lines, line_commit, commits, lang, now_ts)
+    _GIT_CACHE[ck] = res
+    return res
 
 
 def git_run_subcommand(repo_path: str, command_line: str) -> tuple[bool, str]:
@@ -660,5 +746,6 @@ def git_run_subcommand(repo_path: str, command_line: str) -> tuple[bool, str]:
     if not tokens:
         tokens = ["status", "-sb"]
     code, out, err = _run_git(repo_path, tokens, timeout=15.0)
+    invalidate_git_cache()
     combined = "\n".join(part for part in (out.rstrip(), err.rstrip()) if part)
     return (code == 0), (combined or "(ok)")

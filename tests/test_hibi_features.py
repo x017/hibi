@@ -226,7 +226,7 @@ class HibiUpgradeTests(unittest.TestCase):
                 finally:
                     app.close()
 
-            # Cycle through Startup, Dashboard, all 4 Task tabs, all 5 Git tabs, all 3 Notes modes, Settings, Command Palette, and Persian RTL
+            # Cycle through Startup, Dashboard, all 4 Task tabs, all 4 Git tabs, all 3 Notes modes, Settings, Command Palette, and Persian RTL
             scenarios = [
                 ("en", "dashboard", 0, 0, 1, False),
                 ("en", "tasks", 0, 0, 1, False),
@@ -237,7 +237,6 @@ class HibiUpgradeTests(unittest.TestCase):
                 ("en", "git", 0, 1, 1, False),
                 ("en", "git", 0, 2, 1, False),
                 ("en", "git", 0, 3, 1, False),
-                ("en", "git", 0, 4, 1, False),
                 ("en", "notes", 0, 0, 0, False),
                 ("en", "notes", 0, 0, 1, False),
                 ("en", "notes", 0, 0, 2, False),
@@ -310,6 +309,214 @@ class HibiUpgradeTests(unittest.TestCase):
                 tasks_mod._kb_quick_col = ""
                 app.close()
             self.assertEqual(len({t_backlog, t_todo_1, t_todo_2, t_prog, t_rev, t_done}), 6)
+
+    def test_settings_no_lag_and_all_tabs(self) -> None:
+        import time
+        from unittest.mock import patch
+        from nexa import fonts
+        from nexa._context_var import push_current_ui, pop_current_ui
+        import hibi.views.settings as settings_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "settings_perf.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("hibi-perf", repo_root, "https://github.com/x017/hibi")
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "settings"
+
+            app = ui.App("Settings Perf Test", width=1400, height=880, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1400, 880, 1.0)
+                    # Warmup frame
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    ctx.end_frame()
+
+                    rev_before = db.revision
+                    # Verify fonts.find_rtl_font is NEVER called per-frame when rendering Settings!
+                    with patch.object(fonts, "find_rtl_font", side_effect=AssertionError("Must not scan fonts per frame")):
+                        for tab_idx in range(4):
+                            settings_mod._settings_tab = tab_idx
+                            t0 = time.perf_counter()
+                            ctx.begin_frame()
+                            render_hibi(ctx, state, app=app)
+                            ctx.end_frame()
+                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                            self.assertLess(elapsed_ms, 25.0)
+                    self.assertEqual(db.revision, rev_before)
+                finally:
+                    settings_mod._settings_tab = 0
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+
+    def test_node_map_removed_and_flow_dag_chronological_edges(self) -> None:
+        from unittest.mock import patch
+        import hibi.app as app_mod
+        import hibi.views.git_view as git_view_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "dag_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "dev@hibi.local"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Hibi Dev"], cwd=repo, check=True)
+
+            (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "initial commit"], cwd=repo, check=True, capture_output=True)
+
+            (repo / "a.py").write_text("x = 2\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "feat: second step"], cwd=repo, check=True, capture_output=True)
+
+            (repo / "a.py").write_text("x = 3\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "fix: third step"], cwd=repo, check=True, capture_output=True)
+
+            # Dirty working tree file coming next after HEAD
+            (repo / "a.py").write_text("x = 4\n", encoding="utf-8")
+
+            db = Database(Path(tmp) / "dag.db")
+            pid = db.add_project("dag-test", str(repo))
+            state = HibiState(db=db)
+            state.select_project(pid)
+
+            # Verify Node Editor is gone from Command Palette & Git View
+            cmds, _ = app_mod._build_commands(state)
+            self.assertFalse(any("Node Editor" in c.title for c in cmds))
+            self.assertFalse(hasattr(git_view_mod, "_draw_node_editor_tab"))
+
+            captured: dict[str, object] = {}
+            orig_graph_view = ui.graph_view
+
+            def spy_graph_view(gid, nodes, edges=(), **kwargs):
+                captured["nodes"] = list(nodes)
+                captured["edges"] = list(edges)
+                return orig_graph_view(gid, nodes, edges, **kwargs)
+
+            state.current_view = "git"
+            state.git_tab = 2  # Flow Graph (DAG)
+            app = ui.App("DAG Verify", width=1400, height=880, headless=True)
+            try:
+                with patch.object(ui, "graph_view", side_effect=spy_graph_view):
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                app.close()
+
+            nodes = captured["nodes"]
+            edges = captured["edges"]
+            labels = [n["label"] for n in nodes]
+            init_idx = next(i for i, lbl in enumerate(labels) if "initial commit" in lbl)
+            second_idx = next(i for i, lbl in enumerate(labels) if "feat: second step" in lbl)
+            third_idx = next(i for i, lbl in enumerate(labels) if "fix: third step" in lbl)
+            branch_idx = next(i for i, lbl in enumerate(labels) if "main" in lbl)
+            wt_idx = next(i for i, lbl in enumerate(labels) if "a.py" in lbl)
+
+            self.assertEqual(init_idx, 0)
+            edge_pairs = {(e["from"], e["to"]) for e in edges}
+            # Forward chronological flow: initial -> second -> third -> main -> working tree file!
+            self.assertIn((init_idx, second_idx), edge_pairs)
+            self.assertIn((second_idx, third_idx), edge_pairs)
+            self.assertIn((third_idx, branch_idx), edge_pairs)
+            self.assertIn((branch_idx, wt_idx), edge_pairs)
+            # Nothing points backwards into initial commit!
+            self.assertFalse(any(e["to"] == init_idx for e in edges))
+
+    def test_diff_viewer_file_switching_and_git_cache(self) -> None:
+        from unittest.mock import patch
+        import hibi.git_info as git_info_mod
+        import hibi.views.git_view as gv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "diff_repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "dev@hibi.local"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Hibi Dev"], cwd=repo, check=True)
+
+            for i in range(15):
+                (repo / f"mod_{i:02d}.py").write_text(f"val = {i}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "initial 15 files"], cwd=repo, check=True, capture_output=True)
+
+            # Modify 3 files in working tree AND commit another 15-file change so >12 files are selectable!
+            for i in range(15):
+                (repo / f"mod_{i:02d}.py").write_text(f"val = {i + 100}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "feat: update all 15 files"], cwd=repo, check=True, capture_output=True)
+
+            (repo / "mod_00.py").write_text("val = 999\n", encoding="utf-8")
+            (repo / "mod_01.py").write_text("val = 888\n", encoding="utf-8")
+
+            db = Database(Path(tmp) / "diff.db")
+            pid = db.add_project("diff-test", str(repo))
+            state = HibiState(db=db)
+            state.select_project(pid)
+
+            head_sha = state.git_stats.recent_commits[0].full_sha
+            c_files = git_commit_files(str(repo), head_sha)
+            self.assertEqual(len(c_files), 15)
+
+            # Verify diff view receives distinct widget IDs & texts when switching files and runs 0 git subprocesses on cached frames
+            seen_dv_ids: list[str] = []
+            seen_new_texts: list[str] = []
+            orig_dv = ui.diff_view
+
+            def spy_dv(dv_id, old_t, new_t, **kw):
+                seen_dv_ids.append(dv_id)
+                seen_new_texts.append(new_t)
+                return orig_dv(dv_id, old_t, new_t, **kw)
+
+            state.current_view = "git"
+            state.git_tab = 0
+            gv._lazy_subpane = 0
+            gv._diff_kind = "worktree"
+            gv._diff_path = "mod_00.py"
+
+            app = ui.App("Diff Switch Verify", width=1400, height=880, headless=True)
+            try:
+                with patch.object(ui, "diff_view", side_effect=spy_dv):
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                self.assertIn("999", seen_new_texts[-1])
+                first_dv_id = seen_dv_ids[-1]
+
+                # Second steady-state frame on same file must spawn ZERO git subprocesses!
+                app2 = ui.App("Diff Cache Verify", width=1400, height=880, headless=True)
+                try:
+                    with patch.object(git_info_mod, "_run_git", side_effect=AssertionError("Should hit diff cache")):
+                        app2.run(lambda ctx: render_hibi(ctx, state, app=app2), max_frames=2)
+                finally:
+                    app2.close()
+
+                # Switch to mod_01.py -> widget ID and diff content update immediately!
+                gv._diff_path = "mod_01.py"
+                app3 = ui.App("Diff Switch File 2", width=1400, height=880, headless=True)
+                try:
+                    with patch.object(ui, "diff_view", side_effect=spy_dv):
+                        app3.run(lambda ctx: render_hibi(ctx, state, app=app3), max_frames=2)
+                finally:
+                    app3.close()
+                self.assertNotEqual(seen_dv_ids[-1], first_dv_id)
+                self.assertIn("888", seen_new_texts[-1])
+
+                # Also verify switching to file #15 (mod_14.py, beyond old 12-chip cap) in Commit Graph!
+                state.git_tab = 1
+                gv._cg_selected_idx = 0
+                gv._cg_selected_file = "mod_14.py"
+                app4 = ui.App("Commit Graph File 15", width=1400, height=880, headless=True)
+                try:
+                    with patch.object(ui, "diff_view", side_effect=spy_dv):
+                        app4.run(lambda ctx: render_hibi(ctx, state, app=app4), max_frames=2)
+                finally:
+                    app4.close()
+                self.assertIn("114", seen_new_texts[-1])
+            finally:
+                app.close()
 
 
 if __name__ == "__main__":

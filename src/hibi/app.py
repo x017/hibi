@@ -72,22 +72,16 @@ def _build_commands(state: HibiState) -> tuple[list[ui.Command], list[Callable[[
             lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 1)),
         )
         add(
-            "Go to Git: Interactive Node Editor Map",
+            "Go to Git: Chronological Flow Graph (DAG)",
             "Navigation",
             ui.Icon.GIT_BRANCH,
             lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 2)),
         )
         add(
-            "Go to Git: Topology Flow Graph (DAG)",
-            "Navigation",
-            ui.Icon.GIT_BRANCH,
-            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 3)),
-        )
-        add(
             "Go to Git: Blame & Console",
             "Navigation",
             ui.Icon.TERMINAL,
-            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 4)),
+            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 3)),
         )
         add(
             "Go to Notes Studio (Split View)",
@@ -212,19 +206,19 @@ def _handle_global_shortcuts(ctx: ui.UI, state: HibiState) -> None:
 def _draw_sidebar(state: HibiState) -> None:
     proj = state.active_project
     with ui.column(
-        width=226,
+        width=242,
         height=ui.FILL,
-        pad=14,
-        gap=6,
+        pad=16,
+        gap=8,
         bg=ui.Color.SURFACE,
         border_color=ui.Color.BORDER,
         border=1,
         direction=state.direction,
     ):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, pad_y=4, pad_x=6):
-            ui.icon(ui.Icon.SPARKLES, size=18, color=ui.Color.ACCENT)
-            with ui.column(gap=1, width=ui.GROW()):
-                ui.heading(proj["name"] if proj else "Hibi", level=3)
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, pad_y=6, pad_x=4):
+            ui.icon(ui.Icon.SPARKLES, size=20, color=ui.Color.ACCENT)
+            with ui.column(gap=2, width=ui.GROW()):
+                ui.heading((proj["name"] if proj else "Hibi")[:22], level=3)
                 ui.muted(tr(state, "app_title"))
 
         with ui.id_scope("sidebar_cmd"):
@@ -238,31 +232,32 @@ def _draw_sidebar(state: HibiState) -> None:
 
         ui.separator()
 
-        for key, label_key, icon in NAV_KEYS:
-            selected = state.current_view == key
-            if ui.nav_item(tr(state, label_key), icon=icon, selected=selected):
-                state.current_view = key
+        with ui.column(width=ui.FILL, gap=4):
+            for key, label_key, icon in NAV_KEYS:
+                selected = state.current_view == key
+                if ui.nav_item(tr(state, label_key), icon=icon, selected=selected):
+                    state.current_view = key
 
         ui.spacer()
 
         # Live Work Time Sidebar Card
-        with ui.card(id="sidebar_work_card", width=ui.FILL, pad=10, gap=6):
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
+        with ui.card(id="sidebar_work_card", width=ui.FILL, pad=14, gap=8):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                 ui.icon(
                     ui.Icon.CLOCK,
-                    size=14,
+                    size=15,
                     color=ui.Color.SUCCESS if state.timer.running else ui.Color.TEXT_MUTED,
                 )
-                ui.muted(tr(state, "work_time"))
+                ui.label(tr(state, "work_time"))
                 ui.spacer()
                 if state.timer.running:
                     ui.badge(tr(state, "active"), tone=ui.Tone.SUCCESS)
 
             if state.timer.running or state.timer.accumulated > 0:
-                ui.text(format_duration(state.timer.elapsed_seconds()), font=ui.FontRole.MONO, size=17.0, tabular=True)
-                ui.muted((state.timer.task_title or tr(state, "project_work"))[:26])
+                ui.text(format_duration(state.timer.elapsed_seconds()), font=ui.FontRole.MONO, size=19.0, tabular=True)
+                ui.muted((state.timer.task_title or tr(state, "project_work"))[:28])
                 with ui.id_scope("sb_work_active"):
-                    with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
+                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
                         if state.timer.running:
                             if ui.button(tr(state, "pause"), variant=ui.ButtonVariant.SECONDARY, width=ui.GROW()):
                                 state.pause_work()
@@ -286,24 +281,27 @@ def _draw_sidebar(state: HibiState) -> None:
         ui.separator()
 
         with ui.id_scope("sb_footer"):
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=6):
+            with ui.column(width=ui.FILL, gap=6):
                 if ui.button(
                     tr(state, "switch_project"),
                     icon=ui.Icon.FOLDER_OPEN,
                     variant=ui.ButtonVariant.GHOST,
-                    width=ui.GROW(),
+                    width=ui.FILL,
                 ):
                     state.select_project("")
 
-                if ui.button(
-                    "فا" if state.language == "en" else "EN",
-                    variant=ui.ButtonVariant.OUTLINE,
-                ):
-                    state.set_language("fa" if state.language == "en" else "en")
+                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                    if ui.button(
+                        "فارسی · RTL" if state.language == "en" else "English · LTR",
+                        icon=ui.Icon.GLOBE,
+                        variant=ui.ButtonVariant.OUTLINE,
+                        width=ui.GROW(),
+                    ):
+                        state.set_language("fa" if state.language == "en" else "en")
 
-                is_dark = state.theme != "light"
-                if ui.icon_button(ui.Icon.SUN if is_dark else ui.Icon.MOON):
-                    state.set_theme("light" if is_dark else "dark")
+                    is_dark = state.theme != "light"
+                    if ui.icon_button(ui.Icon.SUN if is_dark else ui.Icon.MOON):
+                        state.set_theme("light" if is_dark else "dark")
 
 
 import weakref
@@ -369,19 +367,20 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
                 else:
                     draw_dashboard(state)
 
-    commands, handlers = _build_commands(state)
-    is_open, chosen = ui.command_palette(state.cmd_palette_open, commands)
-    state.cmd_palette_open = is_open
-    if 0 <= chosen < len(handlers):
-        handlers[chosen]()
+    if state.cmd_palette_open:
+        commands, handlers = _build_commands(state)
+        is_open, chosen = ui.command_palette(state.cmd_palette_open, commands)
+        state.cmd_palette_open = is_open
+        if 0 <= chosen < len(handlers):
+            handlers[chosen]()
 
 
 def main() -> None:
     state = HibiState()
     app = ui.App(
         "Hibi — 日々",
-        width=1320,
-        height=840,
+        width=1400,
+        height=880,
         theme=ui.ThemeMode.LIGHT if state.theme == "light" else ui.ThemeMode.DARK,
         accent=ACCENT_MAP.get(state.accent, ui.Accent.BLUE),
     )

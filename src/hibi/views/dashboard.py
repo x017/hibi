@@ -5,7 +5,7 @@ import nexa as ui
 
 from ..git_info import inspect_repo
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, split_git_url, tr
-from ..state import WORK_HEATMAP_PRESETS, HibiState, format_duration, hex_to_color
+from ..state import WORK_HEATMAP_PRESETS, HibiState, color_to_hex, format_duration, hex_to_color
 
 
 _edit_git_link: bool = False
@@ -17,6 +17,7 @@ _work_scope_idx: int = 0          # 0 = All Local Work Hours, 1 = Current Projec
 _cal_view_mode: int = 0           # 0 = Heatmaps + Side Calendar, 1 = Month Event Schedule
 _perf_chart_tab: int = 0          # 0 = Area Trend, 1 = Daily Bars, 2 = Task/Commit Donut
 _perf_range_idx: int = 1          # 0 = 7d, 1 = 14d, 2 = 30d
+_show_hm_palette: bool = False
 
 _selected_date: ui.Date = ui.Date.today()
 _month_view_date: ui.Date = ui.Date.today()
@@ -51,7 +52,7 @@ def _compute_streak(daily_map: dict[str, float | int]) -> int:
 
 def draw_dashboard(state: HibiState) -> None:
     global _edit_git_link, _edit_git_host_idx, _edit_git_slug, _loaded_git_proj_id
-    global _work_scope_idx, _cal_view_mode, _perf_chart_tab, _perf_range_idx
+    global _work_scope_idx, _cal_view_mode, _perf_chart_tab, _perf_range_idx, _show_hm_palette
     global _selected_date, _month_view_date, _manual_work_date, _manual_hours_val, _show_manual_log, _work_target_task_idx
 
     proj = state.active_project
@@ -64,7 +65,7 @@ def draw_dashboard(state: HibiState) -> None:
         effective_url = proj.get("github_url") or state.git_stats.remote_url
         _edit_git_host_idx, _edit_git_slug = split_git_url(effective_url)
         _edit_git_slug = _edit_git_slug.removesuffix(".git")
-        _edit_git_link = not bool(proj.get("github_url"))
+        _edit_git_link = False
 
     gs = state.git_stats
     tasks = state.db.list_tasks(pid)
@@ -99,11 +100,11 @@ def draw_dashboard(state: HibiState) -> None:
     ]
 
     with ui.scroll("dash_scroll", width=ui.FILL, height=ui.FILL):
-        with ui.column(width=ui.FILL, pad=22, gap=16, direction=state.direction):
+        with ui.column(width=ui.FILL, pad=28, gap=22, direction=state.direction):
             # --- Project Header ---
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-                with ui.column(gap=3, width=ui.GROW()):
-                    with ui.row(gap=8, align=ui.Align.CENTER):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+                with ui.column(gap=4, width=ui.GROW()):
+                    with ui.row(gap=10, align=ui.Align.CENTER):
                         ui.heading(proj["name"], level=1)
                         if gs.valid and gs.branch:
                             ui.badge(f"⎇ {gs.branch}", tone=ui.Tone.ACCENT)
@@ -249,8 +250,8 @@ def draw_dashboard(state: HibiState) -> None:
             commit_streak = _compute_streak(gs.daily_commits)
             work_streak = _compute_streak(work_daily_map)
 
-            with ui.row(width=ui.FILL, gap=12):
-                with ui.card(width=ui.GROW(), pad=14):
+            with ui.row(width=ui.FILL, gap=16, align=ui.Align.STRETCH):
+                with ui.card(width=ui.GROW(), height=136, pad=18):
                     ui.metric(
                         tr(state, "total_commits"),
                         str(gs.total_commits),
@@ -258,7 +259,7 @@ def draw_dashboard(state: HibiState) -> None:
                         spark=spark_commits,
                         icon=ui.Icon.GIT_BRANCH,
                     )
-                with ui.card(width=ui.GROW(), pad=14):
+                with ui.card(width=ui.GROW(), height=136, pad=18):
                     ms_txt = f"{done_milestones}/{len(milestones)} milestones" if milestones else "0 milestones"
                     ui.metric(
                         tr(state, "tasks_done"),
@@ -266,14 +267,14 @@ def draw_dashboard(state: HibiState) -> None:
                         delta_label=ms_txt,
                         icon=ui.Icon.CHECK,
                     )
-                with ui.card(width=ui.GROW(), pad=14):
+                with ui.card(width=ui.GROW(), height=136, pad=18):
                     ui.metric(
                         tr(state, "project_work_time"),
                         f"{proj_work_secs / 3600.0:.1f}h",
                         delta_label=format_duration(proj_work_secs),
                         icon=ui.Icon.CLOCK,
                     )
-                with ui.card(width=ui.GROW(), pad=14):
+                with ui.card(width=ui.GROW(), height=136, pad=18):
                     ui.metric(
                         tr(state, "local_work_hours"),
                         f"{all_local_work_secs / 3600.0:.1f}h",
@@ -283,7 +284,7 @@ def draw_dashboard(state: HibiState) -> None:
                     )
 
             # --- Dual Calendar Heatmaps + Connected Calendar Section ---
-            with ui.card(id="dash_heatmaps_card", width=ui.FILL, pad=18, gap=14):
+            with ui.card(id="dash_heatmaps_card", width=ui.FILL, pad=22, gap=18):
                 with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
                     ui.icon(ui.Icon.CALENDAR, size=18, color=ui.Color.ACCENT)
                     ui.heading(tr(state, "calendar_view"), level=3)
@@ -295,10 +296,10 @@ def draw_dashboard(state: HibiState) -> None:
                     )
 
                 if _cal_view_mode == 0:
-                    with ui.row(width=ui.FILL, gap=16, align=ui.Align.START):
-                        with ui.column(width=ui.GROW(), gap=14):
+                    with ui.row(width=ui.FILL, gap=20, align=ui.Align.START):
+                        with ui.column(width=ui.GROW(), gap=16):
                             # 1) Git Commit Calendar Heatmap
-                            with ui.card(width=ui.FILL, pad=14, gap=8):
+                            with ui.card(width=ui.FILL, pad=18, gap=12):
                                 with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                                     ui.icon(ui.Icon.GIT_BRANCH, size=16, color=ui.Color.ACCENT)
                                     ui.heading(tr(state, "commit_heatmap"), level=4)
@@ -311,7 +312,7 @@ def draw_dashboard(state: HibiState) -> None:
                                         "git_cal_heatmap",
                                         hm_start_ui,
                                         commit_vals,
-                                        cell=9.5,
+                                        cell=10.5,
                                         format="%.0f",
                                         unit="commits",
                                     )
@@ -322,37 +323,40 @@ def draw_dashboard(state: HibiState) -> None:
                                     ui.muted("Folder is not a valid Git repository.")
 
                             # 2) User Local Work Hours Calendar Heatmap (with Custom User Color!)
-                            with ui.card(width=ui.FILL, pad=14, gap=10):
-                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            with ui.card(width=ui.FILL, pad=18, gap=12):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
                                     ui.icon(ui.Icon.CLOCK, size=16, color=state.work_heatmap_color)
                                     ui.heading(tr(state, "work_heatmap"), level=4)
+                                    active_work_days = sum(1 for v in work_vals if v > 0)
+                                    ui.muted(f"· {sum(work_vals):.1f} hrs across {active_work_days} days")
                                     ui.spacer()
+                                    picked_col = ui.color_picker("work_hm_picker", state.work_heatmap_color)
+                                    if color_to_hex(picked_col).lower() != state.work_heatmap_hex.lower():
+                                        state.set_work_heatmap_color(picked_col)
+                                    if ui.button(
+                                        "Presets",
+                                        variant=ui.ButtonVariant.SECONDARY if _show_hm_palette else ui.ButtonVariant.GHOST,
+                                    ):
+                                        _show_hm_palette = not _show_hm_palette
                                     _work_scope_idx = ui.segmented(
                                         "work_hm_scope",
                                         [tr(state, "all_projects"), tr(state, "this_project")],
                                         _work_scope_idx,
                                     )
 
-                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
-                                    ui.muted(tr(state, "heatmap_color") + ":")
-                                    picked_col = ui.color_picker("work_hm_picker", state.work_heatmap_color)
-                                    state.set_work_heatmap_color(picked_col)
-
-                                    for preset_name, preset_hex in WORK_HEATMAP_PRESETS:
-                                        is_sel = state.work_heatmap_hex.lower() == preset_hex.lower()
-                                        with ui.id_scope(f"hm_preset_{preset_name}"):
-                                            if ui.chip(preset_name, is_sel) and not is_sel:
-                                                state.set_work_heatmap_color(hex_to_color(preset_hex))
-
-                                    ui.spacer()
-                                    active_work_days = sum(1 for v in work_vals if v > 0)
-                                    ui.muted(f"{sum(work_vals):.1f} hrs · {active_work_days} days")
+                                if _show_hm_palette:
+                                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
+                                        for preset_name, preset_hex in WORK_HEATMAP_PRESETS:
+                                            is_sel = state.work_heatmap_hex.lower() == preset_hex.lower()
+                                            with ui.id_scope(f"hm_preset_{preset_name}"):
+                                                if ui.chip(preset_name, is_sel) and not is_sel:
+                                                    state.set_work_heatmap_color(hex_to_color(preset_hex))
 
                                 clicked_w = ui.calendar_heatmap(
                                     "work_cal_heatmap",
                                     hm_start_ui,
                                     work_vals,
-                                    cell=9.5,
+                                    cell=10.5,
                                     color=state.work_heatmap_color,
                                     format="%.1f",
                                     unit="hrs",
@@ -362,7 +366,7 @@ def draw_dashboard(state: HibiState) -> None:
                                     _month_view_date = _selected_date
 
                         # Connected Interactive Calendar + Selected Date Breakdown
-                        with ui.card(width=272, pad=14, gap=10):
+                        with ui.card(width=288, pad=18, gap=12):
                             _selected_date = ui.calendar("dash_activity_cal", _selected_date)
                             sel_iso = _ui_date_to_py(_selected_date).isoformat()
                             day_commits = gs.daily_commits.get(sel_iso, 0)
@@ -391,12 +395,12 @@ def draw_dashboard(state: HibiState) -> None:
                                 mark = "★" if t["is_milestone"] else ("✓" if t["completed"] else "○")
                                 ui.muted(f"{mark} {t['title'][:32]} ({t['progress']}%)")
 
-                        if ui.button(
-                            tr(state, "log_hours"),
-                            icon=ui.Icon.PLUS,
-                            variant=ui.ButtonVariant.OUTLINE,
-                            width=ui.FILL,
-                        ):
+                            if ui.button(
+                                tr(state, "log_hours"),
+                                icon=ui.Icon.PLUS,
+                                variant=ui.ButtonVariant.OUTLINE,
+                                width=ui.FILL,
+                            ):
                                 _manual_work_date = _selected_date
                                 _show_manual_log = True
 
@@ -502,9 +506,9 @@ def draw_dashboard(state: HibiState) -> None:
                 rank_letter, rank_tone = "C", ui.Tone.WARNING
             star_rating = max(1, min(5, int(round(overall_score / 20.0))))
 
-            with ui.row(width=ui.FILL, gap=16, align=ui.Align.STRETCH):
+            with ui.row(width=ui.FILL, gap=20, align=ui.Align.STRETCH):
                 # Left: Polygon Ranking Star (Radar Chart + Star Rating)
-                with ui.card(width=385, pad=18, gap=10, align=ui.Align.CENTER):
+                with ui.card(width=390, pad=22, gap=14, align=ui.Align.CENTER):
                     with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                         ui.icon(ui.Icon.AWARD, size=18, color=ui.Color.ACCENT)
                         ui.heading(tr(state, "polygon_ranking"), level=3)
@@ -518,7 +522,7 @@ def draw_dashboard(state: HibiState) -> None:
                             ui.Series("Benchmark", [75.0] * 6, color=ui.Color(148, 163, 184, 150)),
                         ],
                         radar_axes,
-                        size=240,
+                        size=246,
                         max_value=100.0,
                         format="%.0f",
                     )
@@ -529,7 +533,7 @@ def draw_dashboard(state: HibiState) -> None:
                         ui.muted(f"Goal: {state.daily_goal_hours:.1f}h/day")
 
                 # Right: Multi-Mode Performance Charts
-                with ui.card(width=ui.GROW(), pad=18, gap=12):
+                with ui.card(width=ui.GROW(), pad=22, gap=14):
                     with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                         ui.icon(ui.Icon.TRENDING_UP, size=18, color=ui.Color.ACCENT)
                         ui.heading(tr(state, "performance_analysis"), level=3)

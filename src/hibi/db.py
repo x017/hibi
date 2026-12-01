@@ -119,8 +119,15 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path))
         self.conn.row_factory = sqlite3.Row
+        self.revision: int = 0
+        self._cache: dict[tuple[Any, ...], Any] = {}
         self._init_schema()
         self._migrate_schema()
+
+    def _commit(self) -> None:
+        self.conn.commit()
+        self.revision += 1
+        self._cache.clear()
 
     def _init_schema(self) -> None:
         self.conn.executescript(
@@ -213,6 +220,9 @@ class Database:
 
     # --- Tags Catalog ---
     def list_tags(self, project_id: Optional[str] = None) -> list[str]:
+        ck = ("list_tags", project_id or "")
+        if ck in self._cache:
+            return list(self._cache[ck])
         raw_custom = self.get_setting("custom_tags", "[]")
         custom = parse_tags(raw_custom)
         merged: list[str] = []
@@ -228,7 +238,8 @@ class Database:
                 for t in parse_tags(row["tags"]):
                     if t not in merged:
                         merged.append(t)
-        return merged
+        self._cache[ck] = merged
+        return list(merged)
 
     def add_tag(self, tag: str) -> list[str]:
         clean = tag.strip().lstrip("#")
@@ -246,10 +257,15 @@ class Database:
 
     # --- Projects ---
     def list_projects(self) -> list[dict[str, Any]]:
+        ck = ("list_projects",)
+        if ck in self._cache:
+            return list(self._cache[ck])
         rows = self.conn.execute(
             "SELECT * FROM projects ORDER BY last_opened_at DESC"
         ).fetchall()
-        return [dict(r) for r in rows]
+        res = [dict(r) for r in rows]
+        self._cache[ck] = res
+        return list(res)
 
     def add_project(self, name: str, repo_path: str, github_url: str = "") -> str:
         pid = new_id()
@@ -258,7 +274,7 @@ class Database:
             "INSERT INTO projects (id, name, repo_path, github_url, created_at, last_opened_at) VALUES (?, ?, ?, ?, ?, ?)",
             (pid, name.strip(), repo_path.strip(), github_url.strip(), ts, ts),
         )
-        self.conn.commit()
+        self._commit()
         return pid
 
     def update_project(
@@ -279,14 +295,14 @@ class Database:
             "UPDATE projects SET name = ?, repo_path = ?, github_url = ? WHERE id = ?",
             (new_name, new_repo, new_gh, project_id),
         )
-        self.conn.commit()
+        self._commit()
 
     def touch_project(self, project_id: str) -> None:
         self.conn.execute(
             "UPDATE projects SET last_opened_at = ? WHERE id = ?",
             (now_iso(), project_id),
         )
-        self.conn.commit()
+        self._commit()
 
     def delete_project(self, project_id: str) -> None:
         self.conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
@@ -294,7 +310,7 @@ class Database:
         self.conn.execute("DELETE FROM work_logs WHERE project_id = ?", (project_id,))
         self.conn.execute("DELETE FROM settings WHERE key LIKE ?", (f"proj:{project_id}:%",))
         self.conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-        self.conn.commit()
+        self._commit()
 
     # --- Tasks & Milestones ---
     def _hydrate_task(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -310,11 +326,16 @@ class Database:
         return d
 
     def list_tasks(self, project_id: str) -> list[dict[str, Any]]:
+        ck = ("list_tasks", project_id)
+        if ck in self._cache:
+            return list(self._cache[ck])
         rows = self.conn.execute(
             "SELECT * FROM tasks WHERE project_id = ? ORDER BY is_milestone DESC, completed ASC, created_at DESC",
             (project_id,),
         ).fetchall()
-        return [self._hydrate_task(r) for r in rows]
+        res = [self._hydrate_task(r) for r in rows]
+        self._cache[ck] = res
+        return list(res)
 
     def get_task(self, task_id: str) -> Optional[dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -378,7 +399,7 @@ class Database:
                 now_iso(),
             ),
         )
-        self.conn.commit()
+        self._commit()
         return tid
 
     def update_task(self, task_id: str, **fields: Any) -> None:
@@ -464,7 +485,7 @@ class Database:
                 task_id,
             ),
         )
-        self.conn.commit()
+        self._commit()
 
     def toggle_task(self, task_id: str) -> None:
         row = self.conn.execute("SELECT completed, description, progress FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -523,7 +544,7 @@ class Database:
         ordered_ids.insert(insert_at, task_id)
         for idx, tid in enumerate(ordered_ids, start=1):
             self.conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ?", (idx, tid))
-        self.conn.commit()
+        self._commit()
 
     def add_task_work_seconds(self, project_id: str, task_id: str, seconds: int, work_date: Optional[str] = None) -> None:
         if seconds <= 0:
@@ -537,11 +558,11 @@ class Database:
             "INSERT INTO work_logs (id, project_id, task_id, seconds, date, logged_at) VALUES (?, ?, ?, ?, ?, ?)",
             (new_id(), project_id, task_id, int(seconds), work_date or today_iso(), now_iso()),
         )
-        self.conn.commit()
+        self._commit()
 
     def delete_task(self, task_id: str) -> None:
         self.conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        self.conn.commit()
+        self._commit()
 
     # --- Notes ---
     def _hydrate_note(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -551,11 +572,16 @@ class Database:
         return d
 
     def list_notes(self, project_id: str) -> list[dict[str, Any]]:
+        ck = ("list_notes", project_id)
+        if ck in self._cache:
+            return list(self._cache[ck])
         rows = self.conn.execute(
             "SELECT * FROM notes WHERE project_id = ? ORDER BY pinned DESC, updated_at DESC",
             (project_id,),
         ).fetchall()
-        return [self._hydrate_note(r) for r in rows]
+        res = [self._hydrate_note(r) for r in rows]
+        self._cache[ck] = res
+        return list(res)
 
     def get_note(self, note_id: str) -> Optional[dict[str, Any]]:
         row = self.conn.execute("SELECT * FROM notes WHERE id = ?", (note_id,)).fetchone()
@@ -591,7 +617,7 @@ class Database:
                 ts,
             ),
         )
-        self.conn.commit()
+        self._commit()
         return nid
 
     def update_note(
@@ -621,7 +647,7 @@ class Database:
                WHERE id = ?""",
             (new_title, new_folder, new_tags, new_pinned, new_fpath, new_content, now_iso(), note_id),
         )
-        self.conn.commit()
+        self._commit()
 
     def save_note_to_disk(self, note_id: str, target_path: Optional[Path] = None) -> Path:
         note = self.get_note(note_id)
@@ -660,34 +686,53 @@ class Database:
 
     def delete_note(self, note_id: str) -> None:
         self.conn.execute("DELETE FROM notes WHERE id = ?", (note_id,))
-        self.conn.commit()
+        self._commit()
 
     # --- Work Logs & Local Workhours ---
     def project_total_work_seconds(self, project_id: str) -> int:
+        ck = ("proj_work_secs", project_id)
+        if ck in self._cache:
+            return int(self._cache[ck])
         row = self.conn.execute(
             "SELECT COALESCE(SUM(seconds), 0) AS total FROM work_logs WHERE project_id = ?",
             (project_id,),
         ).fetchone()
-        return int(row["total"]) if row else 0
+        val = int(row["total"]) if row else 0
+        self._cache[ck] = val
+        return val
 
     def user_total_work_seconds(self) -> int:
+        ck = ("user_work_secs",)
+        if ck in self._cache:
+            return int(self._cache[ck])
         row = self.conn.execute(
             "SELECT COALESCE(SUM(seconds), 0) AS total FROM work_logs"
         ).fetchone()
-        return int(row["total"]) if row else 0
+        val = int(row["total"]) if row else 0
+        self._cache[ck] = val
+        return val
 
     def user_today_work_seconds(self) -> int:
+        t_iso = today_iso()
+        ck = ("user_today_secs", t_iso)
+        if ck in self._cache:
+            return int(self._cache[ck])
         row = self.conn.execute(
             "SELECT COALESCE(SUM(seconds), 0) AS total FROM work_logs WHERE date = ?",
-            (today_iso(),),
+            (t_iso,),
         ).fetchone()
-        return int(row["total"]) if row else 0
+        val = int(row["total"]) if row else 0
+        self._cache[ck] = val
+        return val
 
     def daily_work_map(self, project_id: Optional[str] = None, since_days: int = 370) -> dict[str, float]:
         """Return ISO-date -> hours worked.
 
         If ``project_id`` is None, aggregates ALL local user work hours across all projects.
         """
+        ck = ("daily_work_map", project_id or "", since_days, today_iso())
+        if ck in self._cache:
+            return dict(self._cache[ck])
         since_iso = (date.today() - timedelta(days=since_days)).isoformat()
         if project_id:
             rows = self.conn.execute(
@@ -705,7 +750,9 @@ class Database:
                    GROUP BY date""",
                 (since_iso,),
             ).fetchall()
-        return {str(r["date"]): round(float(r["secs"]) / 3600.0, 2) for r in rows}
+        res = {str(r["date"]): round(float(r["secs"]) / 3600.0, 2) for r in rows}
+        self._cache[ck] = res
+        return dict(res)
 
     def daily_work_hours(self, project_id: Optional[str], days: int = 7) -> list[tuple[str, float]]:
         by_date = self.daily_work_map(project_id=project_id, since_days=max(days + 2, 14))
@@ -717,6 +764,9 @@ class Database:
         return out
 
     def work_logs_for_date(self, iso_date: str, project_id: Optional[str] = None) -> list[dict[str, Any]]:
+        ck = ("work_logs_for_date", iso_date, project_id or "")
+        if ck in self._cache:
+            return list(self._cache[ck])
         if project_id:
             rows = self.conn.execute(
                 "SELECT * FROM work_logs WHERE project_id = ? AND date = ? ORDER BY logged_at DESC",
@@ -727,7 +777,9 @@ class Database:
                 "SELECT * FROM work_logs WHERE date = ? ORDER BY logged_at DESC",
                 (iso_date,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        res = [dict(r) for r in rows]
+        self._cache[ck] = res
+        return list(res)
 
     # --- Per-Project Node Editor Graph Persistence ---
     def get_repo_graph_state(self, project_id: str) -> dict[str, Any]:
@@ -746,15 +798,24 @@ class Database:
 
     # --- Settings & Backup ---
     def get_setting(self, key: str, default: str = "") -> str:
+        ck = ("setting", key)
+        if ck in self._cache:
+            val = self._cache[ck]
+            return default if val is None else str(val)
         row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return str(row["value"]) if row else default
+        val = str(row["value"]) if row else None
+        self._cache[ck] = val
+        return default if val is None else val
 
     def set_setting(self, key: str, value: str) -> None:
+        cur = self.get_setting(key, "__MISSING__")
+        if cur == value:
+            return
         self.conn.execute(
             "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, value),
         )
-        self.conn.commit()
+        self._commit()
 
     def export_backup_json(self, target: Path) -> Path:
         payload = {

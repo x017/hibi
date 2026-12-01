@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 import nexa as ui
+from nexa._context_var import get_current_ui
 
 from ..db import compute_markdown_checklist
 from ..i18n import tr
@@ -56,6 +57,7 @@ _template_idx: int = 0
 _use_code_editor: bool = True
 _new_custom_tag: str = ""
 _show_outline: bool = True
+_show_note_props: bool = False
 
 _import_picker_open: bool = False
 _export_picker_open: bool = False
@@ -141,7 +143,7 @@ def _extract_headings(md: str) -> list[tuple[int, str]]:
 def draw_notes(state: HibiState) -> None:
     global _open_tab_ids, _loaded_note_id, _loaded_proj_id
     global _buf_title, _buf_folder, _buf_content, _dirty, _auto_save
-    global _note_search, _filter_tag_flags, _template_idx, _use_code_editor, _new_custom_tag, _show_outline
+    global _note_search, _filter_tag_flags, _template_idx, _use_code_editor, _new_custom_tag, _show_outline, _show_note_props
     global _import_picker_open, _export_picker_open
     global _explorer_split, _editor_preview_split
 
@@ -177,11 +179,11 @@ def draw_notes(state: HibiState) -> None:
             _flush_save(state)
             state.notify("Note saved", ui.Tone.SUCCESS)
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=20, gap=12, direction=state.direction):
+    with ui.column(width=ui.FILL, height=ui.FILL, pad=24, gap=12, direction=state.direction):
         # --- Studio Header ---
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-            with ui.column(gap=2, width=ui.GROW()):
-                ui.heading(f"{tr(state, 'notes_title')} — {proj['name']}", level=1)
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+            with ui.column(gap=3, width=ui.GROW()):
+                ui.heading(f"{tr(state, 'notes_title')} — {proj['name']}", level=2)
                 ui.muted(tr(state, "notes_subtitle"))
 
             with ui.id_scope("notes_header_actions"):
@@ -421,51 +423,63 @@ def draw_notes(state: HibiState) -> None:
                                 if ui.toolbar_button(label="Table", tooltip="Markdown Table"):
                                     _append_snippet("| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n")
 
-                        # 3) Clean Metadata & Multi-Select Tag Bar
+                        # 3) Compact Document Header + Progressive-Disclosure Properties Drawer
                         note_deleted = False
-                        with ui.card(id="note_meta_card", width=ui.FILL, pad=10, gap=8):
-                            with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
-                                new_t = ui.input("note_meta_title", _buf_title, placeholder="Note title", width=230)
-                                if new_t != _buf_title:
-                                    _buf_title = new_t
-                                    _dirty = True
+                        with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+                            new_t = ui.input("note_meta_title", _buf_title, placeholder="Note title", width=ui.GROW())
+                            if new_t != _buf_title:
+                                _buf_title = new_t
+                                _dirty = True
 
-                                ui.muted("Folder:")
-                                new_f = ui.input("note_meta_folder", _buf_folder, placeholder="Folder", width=130)
-                                if new_f != _buf_folder:
-                                    _buf_folder = new_f
-                                    _dirty = True
+                            ui.badge(f"📁 {_buf_folder or 'General'}", tone=ui.Tone.NEUTRAL)
+                            for tg in active_note["tags_list"][:3]:
+                                ui.badge(f"#{tg}", tone=ui.Tone.INFO)
 
-                                is_pinned = bool(active_note["pinned"])
-                                with ui.id_scope(f"pin_chip_{_loaded_note_id}"):
-                                    if ui.chip("📌 Pin", is_pinned) != is_pinned:
-                                        state.db.update_note(_loaded_note_id, pinned=not is_pinned)
+                            is_pinned = bool(active_note["pinned"])
+                            with ui.id_scope(f"pin_chip_{_loaded_note_id}"):
+                                if ui.chip("📌 Pin", is_pinned) != is_pinned:
+                                    state.db.update_note(_loaded_note_id, pinned=not is_pinned)
 
-                                with ui.id_scope("note_ed_engine_chip"):
-                                    _use_code_editor = ui.chip("Code Editor", _use_code_editor)
-                                if state.notes_mode == 2:
-                                    with ui.id_scope("note_outline_chip"):
-                                        _show_outline = ui.chip("Outline", _show_outline)
+                            if ui.button(
+                                "Hide Properties" if _show_note_props else "Properties & Tags",
+                                icon=ui.Icon.SLIDERS_HORIZONTAL,
+                                variant=ui.ButtonVariant.SECONDARY if _show_note_props else ui.ButtonVariant.OUTLINE,
+                            ):
+                                _show_note_props = not _show_note_props
 
-                                ui.spacer()
-                                ui.copy_button("copy_note_md", _buf_content)
+                            ui.copy_button("copy_note_md", _buf_content)
 
-                                with ui.id_scope(f"del_note_{_loaded_note_id}"):
-                                    if ui.confirm_button("Delete", confirm_label="Delete?"):
-                                        del_id = _loaded_note_id
-                                        if del_id in _open_tab_ids:
-                                            _open_tab_ids.remove(del_id)
-                                        state.db.delete_note(del_id)
-                                        _loaded_note_id = _open_tab_ids[-1] if _open_tab_ids else ""
-                                        if _loaded_note_id:
-                                            rem = state.db.get_note(_loaded_note_id)
-                                            if rem:
-                                                _load_note_into_buffer(rem)
-                                        state.notify("Note deleted", ui.Tone.NEUTRAL)
-                                        note_deleted = True
+                            with ui.id_scope(f"del_note_{_loaded_note_id}"):
+                                if ui.confirm_button("Delete", confirm_label="Delete?"):
+                                    del_id = _loaded_note_id
+                                    if del_id in _open_tab_ids:
+                                        _open_tab_ids.remove(del_id)
+                                    state.db.delete_note(del_id)
+                                    _loaded_note_id = _open_tab_ids[-1] if _open_tab_ids else ""
+                                    if _loaded_note_id:
+                                        rem = state.db.get_note(_loaded_note_id)
+                                        if rem:
+                                            _load_note_into_buffer(rem)
+                                    state.notify("Note deleted", ui.Tone.NEUTRAL)
+                                    note_deleted = True
 
-                            if not note_deleted:
-                                with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                        if not note_deleted and _show_note_props:
+                            with ui.card(id="note_meta_card", width=ui.FILL, pad=14, gap=10):
+                                with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+                                    ui.muted("Folder:")
+                                    new_f = ui.input("note_meta_folder", _buf_folder, placeholder="Folder", width=160)
+                                    if new_f != _buf_folder:
+                                        _buf_folder = new_f
+                                        _dirty = True
+
+                                    with ui.id_scope("note_ed_engine_chip"):
+                                        _use_code_editor = ui.chip("Syntax Code Editor", _use_code_editor)
+                                    if state.notes_mode == 2:
+                                        with ui.id_scope("note_outline_chip"):
+                                            _show_outline = ui.chip("Show Outline", _show_outline)
+
+                                    ui.spacer()
+
                                     ui.muted(tr(state, "tags") + ":")
                                     note_tag_set = set(active_note["tags_list"])
                                     n_flags = [tg in note_tag_set for tg in all_tags]
@@ -474,8 +488,8 @@ def draw_notes(state: HibiState) -> None:
                                         all_tags,
                                         n_flags,
                                         placeholder=tr(state, "select_tags"),
-                                        max_chips=5,
-                                        width=ui.GROW(),
+                                        max_chips=4,
+                                        width=280,
                                     )
                                     if new_n_flags != n_flags:
                                         chosen_tgs = [tg for tg, flg in zip(all_tags, new_n_flags) if flg]
@@ -485,7 +499,7 @@ def draw_notes(state: HibiState) -> None:
                                         "note_new_tag_in",
                                         _new_custom_tag,
                                         placeholder="Add tag...",
-                                        width=120,
+                                        width=125,
                                     )
                                     with ui.id_scope("add_note_tag_btn"):
                                         if ui.button("+ Tag", variant=ui.ButtonVariant.OUTLINE):
@@ -498,38 +512,39 @@ def draw_notes(state: HibiState) -> None:
                                                 state.db.update_note(_loaded_note_id, tags=merged_tgs)
                                                 _new_custom_tag = ""
 
-                                note_chk = compute_markdown_checklist(_buf_content)
-                                if note_chk is not None:
-                                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                                        ui.muted(f"Checklist ({note_chk[0]}/{note_chk[1]}):")
-                                        ui.progress(
-                                            note_chk[2] / 100.0,
-                                            width=ui.GROW(),
-                                            show_value=True,
-                                            tone=ui.Tone.SUCCESS if note_chk[2] >= 100 else ui.Tone.ACCENT,
-                                        )
-
                         if not note_deleted:
+                            note_chk = compute_markdown_checklist(_buf_content)
+                            if note_chk is not None:
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                                    ui.muted(f"Checklist ({note_chk[0]}/{note_chk[1]}):")
+                                    ui.progress(
+                                        note_chk[2] / 100.0,
+                                        width=ui.GROW(),
+                                        show_value=True,
+                                        tone=ui.Tone.SUCCESS if note_chk[2] >= 100 else ui.Tone.ACCENT,
+                                    )
+
                             # 4) Editor / Split / Reader Body
+                            ed_h = max(320.0, float(get_current_ui().viewport_size.y) - (405.0 if _show_note_props else 330.0))
                             if state.notes_mode == 0:
-                                _draw_markdown_input(_loaded_note_id, height=440.0)
+                                _draw_markdown_input(_loaded_note_id, height=ed_h)
                             elif state.notes_mode == 1:
                                 with ui.split("notes_ed_prev_split", _editor_preview_split, width=ui.FILL, height=ui.GROW()) as esp:
-                                    _draw_markdown_input(_loaded_note_id, height=440.0)
+                                    _draw_markdown_input(_loaded_note_id, height=ed_h)
                                     esp.next()
                                     _draw_markdown_preview(_loaded_note_id)
                                 _editor_preview_split = esp.ratio
                             else:
-                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=10):
+                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=14):
                                     with ui.column(width=ui.GROW(), height=ui.FILL):
                                         _draw_markdown_preview(_loaded_note_id)
                                     headings = _extract_headings(_buf_content)
                                     if _show_outline and headings:
-                                        with ui.card(width=220, height=ui.FILL, pad=12, gap=6):
+                                        with ui.card(width=240, height=ui.FILL, pad=16, gap=8):
                                             ui.heading("Outline", level=4)
                                             ui.separator()
                                             with ui.scroll("note_outline_sc", width=ui.FILL, height=ui.FILL):
-                                                with ui.column(width=ui.FILL, gap=4):
+                                                with ui.column(width=ui.FILL, gap=6):
                                                     for lvl, h_txt in headings:
                                                         with ui.row(width=ui.FILL, pad_y=2, pad_left=float((lvl - 1) * 10)):
                                                             ui.muted(f"{'• ' if lvl > 1 else ''}{h_txt}")
@@ -584,7 +599,7 @@ def _draw_markdown_input(note_id: str, height: float = 440.0) -> None:
 
 def _draw_markdown_preview(note_id: str) -> None:
     global _buf_content, _dirty
-    with ui.card(width=ui.FILL, height=ui.FILL, pad=16):
+    with ui.card(width=ui.FILL, height=ui.FILL, pad=22):
         with ui.scroll(f"note_md_prev_sc_{note_id}", width=ui.FILL, height=ui.FILL):
             if not _buf_content.strip():
                 ui.muted("Empty note — type Markdown on the left to see live rendered formatting.")
