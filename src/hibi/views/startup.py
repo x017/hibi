@@ -3,82 +3,223 @@ from __future__ import annotations
 from pathlib import Path
 import nexa as ui
 
-from hibi.state import HibiState
+from ..git_info import inspect_repo
+from ..i18n import GIT_LINK_PREFIXES, join_git_url, split_git_url, tr
+from ..state import HibiState, format_duration
 
 
-class StartupViewState:
-    def __init__(self) -> None:
-        self.name: str = ""
-        self.repo_path: str = str(Path.cwd())
-        self.github_url: str = ""
-        self.picking_folder: bool = False
+_new_name = ""
+_new_path = ""
+_git_prefix_idx = 0
+_git_slug = ""
+_last_autofilled_path = ""
+_picker_open = False
 
 
-_sv = StartupViewState()
+def _autofill_from_repo(folder: str) -> None:
+    global _new_name, _git_prefix_idx, _git_slug, _last_autofilled_path
+    clean = folder.strip()
+    if not clean or clean == _last_autofilled_path:
+        return
+    _last_autofilled_path = clean
+    p = Path(clean).expanduser()
+    if p.exists():
+        if not _new_name.strip():
+            _new_name = p.name
+        stats = inspect_repo(str(p))
+        if stats.valid and stats.remote_url and not _git_slug.strip():
+            p_idx, slug = split_git_url(stats.remote_url)
+            _git_prefix_idx = p_idx
+            _git_slug = slug.removesuffix(".git")
 
 
 def draw_startup(state: HibiState) -> None:
+    global _new_name, _new_path, _git_prefix_idx, _git_slug, _last_autofilled_path, _picker_open
+
     projects = state.db.list_projects()
+    total_local_work = state.db.user_total_work_seconds()
 
-    with ui.column(gap=20, pad=32, width=ui.GROW(), height=ui.GROW()):
-        with ui.column(gap=4):
-            ui.text("Hibi — 日々", size=28)
-            ui.text("Personal Project & Git Workspace", size=14)
+    with ui.scroll("startup_scroll", width=ui.FILL, height=ui.FILL):
+        with ui.column(
+            width=ui.FILL,
+            pad=36,
+            gap=22,
+            align=ui.Align.CENTER,
+            direction=state.direction,
+        ):
+            with ui.row(width=760, align=ui.Align.CENTER, gap=10, direction=state.direction):
+                with ui.column(gap=4, width=ui.GROW()):
+                    ui.heading(tr(state, "app_title"), level=1)
+                    ui.muted(tr(state, "app_subtitle"))
 
-        with ui.card(pad=18, width=ui.GROW()):
-            with ui.column(gap=12, width=ui.GROW()):
-                ui.text("Add Project / Git Repository", size=16)
-                with ui.row(gap=10, align=ui.Align.CENTER, width=ui.GROW()):
-                    _sv.name = ui.input("proj_name", _sv.name, placeholder="Project name (e.g. Hibi)", width=200)
-                    _sv.repo_path = ui.input("proj_path", _sv.repo_path, placeholder="/path/to/local/git/repo", width=ui.GROW())
-                    if ui.button("Browse", icon=ui.Icon.FOLDER, variant=ui.ButtonVariant.OUTLINE):
-                        _sv.picking_folder = True
-                    _sv.github_url = ui.input("proj_gh", _sv.github_url, placeholder="GitHub URL (optional)", width=220)
-                    if ui.button("Add & Open", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.PRIMARY):
-                        name = _sv.name.strip() or Path(_sv.repo_path.strip()).name or "Untitled"
-                        if _sv.repo_path.strip():
-                            pid = state.db.add_project(name, _sv.repo_path, _sv.github_url)
-                            _sv.name = ""
-                            _sv.github_url = ""
-                            state.open_project(pid)
-                            return
+                ui.badge(f"{tr(state, 'local_work_hours')}: {format_duration(total_local_work)}", tone=ui.Tone.SUCCESS)
 
-                if _sv.picking_folder:
-                    fp = ui.file_picker(
-                        "proj_folder",
-                        _sv.repo_path,
-                        title="Select Git Repository",
+                lang_idx = 1 if state.language == "fa" else 0
+                new_lang_idx = ui.segmented("startup_lang", ["EN", "فارسی"], lang_idx)
+                if new_lang_idx != lang_idx:
+                    state.set_language("fa" if new_lang_idx == 1 else "en")
+
+                is_dark = state.theme != "light"
+                with ui.id_scope("startup_theme_btn"):
+                    if ui.icon_button(ui.Icon.SUN if is_dark else ui.Icon.MOON):
+                        state.set_theme("light" if is_dark else "dark")
+
+            # Add New Project Card (with Git Link Prefix!)
+            with ui.card(id="startup_add_card", width=760, pad=22, gap=14):
+                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                    ui.icon(ui.Icon.FOLDER_OPEN, size=18, color=ui.Color.ACCENT)
+                    ui.heading(tr(state, "add_project"), level=3)
+
+                with ui.row(width=ui.FILL, gap=12, align=ui.Align.END):
+                    with ui.column(gap=4, width=230):
+                        ui.label("Project Name" if not state.is_rtl else "نام پروژه")
+                        _new_name = ui.input(
+                            "proj_name_in",
+                            _new_name,
+                            placeholder="e.g. hibi",
+                            clearable=True,
+                            width=ui.FILL,
+                        )
+                    with ui.column(gap=4, width=ui.GROW()):
+                        ui.label("Local Git Repository Folder" if not state.is_rtl else "مسیر پوشه مخزن گیت محلی")
+                        with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                            _new_path = ui.input(
+                                "proj_path_in",
+                                _new_path,
+                                placeholder="/path/to/git-repo",
+                                clearable=True,
+                                width=ui.GROW(),
+                            )
+                            if ui.button(
+                                tr(state, "browse"),
+                                icon=ui.Icon.FOLDER,
+                                variant=ui.ButtonVariant.SECONDARY,
+                            ):
+                                _picker_open = True
+
+                if _picker_open:
+                    res = ui.file_picker(
+                        "pick_repo_dir",
+                        _new_path or str(Path.home()),
+                        title="Select Git Repository Folder",
                         folders=True,
-                        start=_sv.repo_path,
                     )
-                    if fp.path:
-                        _sv.repo_path = fp.path
-                        _sv.picking_folder = False
-                    elif getattr(fp, "cancelled", False):
-                        _sv.picking_folder = False
+                    if res.confirmed:
+                        _new_path = res.path
+                        _autofill_from_repo(res.path)
+                        _picker_open = False
+                    elif not res.open:
+                        _picker_open = False
 
-        with ui.column(gap=10, width=ui.GROW()):
-            ui.text("Your Projects", size=16)
-            if not projects:
-                ui.empty_state(
-                    "No projects yet",
-                    description="Add a local Git repository above to get started.",
-                    icon=ui.Icon.FOLDER,
-                )
-            else:
-                for proj in projects:
-                    with ui.id_scope(f"proj_{proj['id']}"):
-                        with ui.card(pad=14, width=ui.GROW()):
-                            with ui.row(justify=ui.Justify.BETWEEN, align=ui.Align.CENTER, width=ui.GROW()):
-                                with ui.column(gap=2):
-                                    ui.text(proj["name"], size=16)
-                                    ui.text(proj["repo_path"], size=12)
+                if _new_path.strip():
+                    _autofill_from_repo(_new_path)
+
+                # Git Link Row with Host Prefix!
+                with ui.column(gap=4, width=ui.FILL):
+                    ui.label(tr(state, "git_link"))
+                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                        host_labels = ["GitHub", "GitLab", "Codeberg", "Bitbucket"]
+                        _git_prefix_idx = ui.select("proj_git_host", host_labels, _git_prefix_idx, width=125)
+                        active_prefix = GIT_LINK_PREFIXES[_git_prefix_idx]
+                        _git_slug = ui.input(
+                            "proj_gh_in",
+                            _git_slug,
+                            prefix=active_prefix,
+                            placeholder="owner/repository",
+                            clearable=True,
+                            width=ui.GROW(),
+                        )
+                        if ui.button(
+                            tr(state, "add_and_open"),
+                            icon=ui.Icon.PLUS,
+                            variant=ui.ButtonVariant.PRIMARY,
+                        ):
+                            rp = _new_path.strip()
+                            p = Path(rp).expanduser() if rp else None
+                            if not p or not p.exists():
+                                state.notify("Please select a valid local folder.", ui.Tone.WARNING)
+                            else:
+                                pname = _new_name.strip() or p.name
+                                full_git_url = join_git_url(_git_prefix_idx, _git_slug)
+                                pid = state.db.add_project(pname, str(p.resolve()), full_git_url)
+                                _new_name = ""
+                                _new_path = ""
+                                _git_slug = ""
+                                _last_autofilled_path = ""
+                                state.select_project(pid)
+                                state.current_view = "dashboard"
+                                state.notify(f"Opened {pname}", ui.Tone.SUCCESS)
+
+                cwd_repo = Path.cwd()
+                if not projects and (cwd_repo / ".git").exists():
+                    with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                        ui.muted(f"Detected repository in current folder: {cwd_repo}")
+                        ui.spacer()
+                        if ui.button("Quick Add Current Repo", icon=ui.Icon.SPARKLES, variant=ui.ButtonVariant.OUTLINE):
+                            st = inspect_repo(str(cwd_repo))
+                            gh = st.remote_url.removesuffix(".git") if st.remote_url else ""
+                            pid = state.db.add_project(cwd_repo.name, str(cwd_repo), gh)
+                            state.select_project(pid)
+                            state.current_view = "dashboard"
+
+            # Existing Projects List
+            with ui.column(width=760, gap=10):
+                with ui.row(width=ui.FILL, align=ui.Align.CENTER):
+                    ui.heading(tr(state, "your_projects"), level=3)
+                    ui.spacer()
+                    ui.badge(f"{len(projects)}", tone=ui.Tone.NEUTRAL)
+
+                if not projects:
+                    ui.empty_state(
+                        "No projects added yet" if not state.is_rtl else "هنوز پروژه‌ای اضافه نشده است",
+                        description="Select a local Git repository folder above to unlock heatmaps, LazyGit, milestones, and Markdown studio.",
+                        icon=ui.Icon.FOLDER,
+                    )
+                else:
+                    for proj in projects:
+                        pid = proj["id"]
+                        p_tasks = state.db.list_tasks(pid)
+                        p_notes = state.db.list_notes(pid)
+                        p_secs = state.db.project_total_work_seconds(pid)
+                        done_cnt = sum(1 for t in p_tasks if t["completed"])
+
+                        with ui.id_scope(f"proj_card_{pid}"):
+                            with ui.card(width=ui.FILL, pad=16, gap=8):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+                                    ui.avatar(proj["name"][:2].upper(), size=38)
+                                    with ui.column(gap=3, width=ui.GROW()):
+                                        with ui.row(gap=8, align=ui.Align.CENTER):
+                                            ui.heading(proj["name"], level=4)
+                                            if proj["github_url"]:
+                                                _, slug = split_git_url(proj["github_url"])
+                                                ui.badge(slug or proj["github_url"], tone=ui.Tone.INFO)
+                                        ui.muted(proj["repo_path"])
+                                        with ui.row(gap=8, align=ui.Align.CENTER):
+                                            ui.badge(f"Tasks {done_cnt}/{len(p_tasks)}", tone=ui.Tone.NEUTRAL)
+                                            ui.badge(f"Notes {len(p_notes)}", tone=ui.Tone.NEUTRAL)
+                                            ui.badge(f"{tr(state, 'work_time')}: {format_duration(p_secs)}", tone=ui.Tone.ACCENT)
+
                                     if proj["github_url"]:
-                                        ui.text(proj["github_url"], size=12)
-                                with ui.row(gap=8):
-                                    if ui.button("Open", variant=ui.ButtonVariant.PRIMARY):
-                                        state.open_project(proj["id"])
-                                        return
-                                    if ui.button("", icon=ui.Icon.TRASH, variant=ui.ButtonVariant.GHOST):
-                                        state.db.delete_project(proj["id"])
-                                        return
+                                        if ui.button(
+                                            tr(state, "open_link"),
+                                            icon=ui.Icon.EXTERNAL_LINK,
+                                            variant=ui.ButtonVariant.GHOST,
+                                        ):
+                                            ui.open_url(proj["github_url"])
+
+                                    if ui.button(
+                                        tr(state, "open"),
+                                        icon=ui.Icon.ARROW_RIGHT,
+                                        variant=ui.ButtonVariant.PRIMARY,
+                                    ):
+                                        state.select_project(pid)
+                                        state.current_view = "dashboard"
+
+                                    if ui.confirm_button(
+                                        "Remove" if not state.is_rtl else "حذف",
+                                        confirm_label="Confirm?",
+                                    ):
+                                        state.db.delete_project(pid)
+                                        if state.active_project_id == pid:
+                                            state.active_project_id = ""
+                                        state.notify(f"Removed {proj['name']}", ui.Tone.NEUTRAL)

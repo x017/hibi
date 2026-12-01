@@ -1,118 +1,148 @@
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import nexa as ui
 
-from hibi.db import Database
-from hibi.git_info import GitRepoStats, inspect_repo
+from .db import Database
+from .git_info import GitStats, inspect_repo
+from .i18n import tr
 
 
-ACCENT_MAP = {
+ACCENT_MAP: dict[str, ui.Accent] = {
     "blue": ui.Accent.BLUE,
     "violet": ui.Accent.VIOLET,
-    "rose": ui.Accent.ROSE,
-    "coral": ui.Accent.CORAL,
-    "orange": ui.Accent.ORANGE,
-    "amber": ui.Accent.AMBER,
     "green": ui.Accent.GREEN,
+    "amber": ui.Accent.AMBER,
+    "orange": ui.Accent.ORANGE,
+    "coral": ui.Accent.CORAL,
+    "rose": ui.Accent.ROSE,
     "neutral": ui.Accent.NEUTRAL,
 }
 
 
+WORK_HEATMAP_PRESETS: list[tuple[str, str]] = [
+    ("Emerald", "#10b981"),
+    ("Cyan", "#06b6d4"),
+    ("Amber", "#f59e0b"),
+    ("Violet", "#8b5cf6"),
+    ("Rose", "#f43f5e"),
+    ("Sky", "#3b82f6"),
+]
+
+
+def color_to_hex(c: ui.Color) -> str:
+    return f"#{int(c.r):02x}{int(c.g):02x}{int(c.b):02x}"
+
+
+def hex_to_color(hex_str: str, fallback: str = "#10b981") -> ui.Color:
+    try:
+        return ui.Color.hex(hex_str.strip())
+    except Exception:
+        return ui.Color.hex(fallback)
+
+
+@dataclass
 class WorkTimer:
-    """Live working-hours timer ('timeplay') for a project or specific task."""
+    """Live Work Time tracker for active tasks and project sessions."""
+    running: bool = False
+    task_id: str = ""
+    task_title: str = ""
+    started_at: float = 0.0
+    accumulated: float = 0.0
 
-    def __init__(self, state: HibiState) -> None:
-        self.state = state
-        self.running: bool = False
-        self.task_id: str = ""
-        self.task_title: str = ""
-        self.elapsed_seconds: int = 0
-        self.last_tick: float = time.monotonic()
-
-    def start(self, task_id: str = "", task_title: str = "") -> None:
-        if self.running and self.task_id == task_id:
-            return
-        if self.elapsed_seconds > 0:
-            self.flush()
-        self.task_id = task_id
-        self.task_title = task_title or "Project Work"
-        self.elapsed_seconds = 0
-        self.running = True
-        self.last_tick = time.monotonic()
-
-    def pause(self) -> None:
-        self.tick()
-        self.running = False
-
-    def stop_and_save(self) -> None:
-        self.tick()
-        self.running = False
-        self.flush()
-
-    def flush(self) -> None:
-        if self.elapsed_seconds > 0 and self.state.active_project_id:
-            self.state.db.add_task_work_seconds(
-                self.state.active_project_id,
-                self.task_id,
-                self.elapsed_seconds,
-            )
-            self.elapsed_seconds = 0
-
-    def tick(self) -> None:
-        if not self.running:
-            return
-        now = time.monotonic()
-        delta = int(now - self.last_tick)
-        if delta >= 1:
-            self.last_tick += delta
-            self.elapsed_seconds += delta
-
-    def formatted(self) -> str:
-        hrs, rem = divmod(self.elapsed_seconds, 3600)
-        mins, secs = divmod(rem, 60)
-        return f"{hrs:02d}:{mins:02d}:{secs:02d}"
+    def elapsed_seconds(self) -> int:
+        extra = (time.monotonic() - self.started_at) if self.running else 0.0
+        return max(0, int(self.accumulated + extra))
 
 
-def format_duration(seconds: int) -> str:
-    hrs, rem = divmod(max(0, seconds), 3600)
-    mins = rem // 60
-    if hrs > 0:
-        return f"{hrs}h {mins}m"
-    return f"{mins}m"
-
-
+@dataclass
 class HibiState:
-    def __init__(self, db: Optional[Database] = None) -> None:
-        self.db = db or Database()
-        self.route: str = "startup"
-        self.active_project_id: str = ""
-        self.git_stats: GitRepoStats = GitRepoStats()
-        self.work_timer = WorkTimer(self)
-        self.toast_message: Optional[str] = None
+    db: Database = field(default_factory=Database)
+    active_project_id: str = ""
+    current_view: str = "dashboard"
+    theme: str = "dark"          # "dark" | "light" | "system"
+    accent: str = "blue"
+    language: str = "en"         # "en" | "fa"
+    work_heatmap_hex: str = "#10b981"
+    daily_goal_hours: float = 4.0
+
+    git_stats: GitStats = field(default_factory=GitStats)
+    timer: WorkTimer = field(default_factory=WorkTimer)
+
+    # Sub-view navigation targets (addressable from Command Palette)
+    tasks_tab: int = 0           # 0=Todo, 1=Kanban, 2=Gantt, 3=Calendar
+    git_tab: int = 0             # 0=LazyGit, 1=Commit Graph, 2=Node Editor, 3=Flow Graph, 4=Blame & Console
+    notes_mode: int = 1          # 0=Editor, 1=Split, 2=Reader
+    selected_note_id: str = ""
+    selected_task_id: str = ""
+
+    # Command palette & cross-view triggers
+    cmd_palette_open: bool = False
+    trigger_save_note: bool = False
+
+    pending_toast: Optional[tuple[str, ui.Tone]] = None
+
+    def __post_init__(self) -> None:
+        self.theme = self.db.get_setting("theme", "dark")
+        self.accent = self.db.get_setting("accent", "blue")
+        self.language = self.db.get_setting("language", "en")
+        self.work_heatmap_hex = self.db.get_setting("work_heatmap_color", "#10b981")
+        try:
+            self.daily_goal_hours = max(0.5, min(16.0, float(self.db.get_setting("daily_goal_hours", "4.0"))))
+        except ValueError:
+            self.daily_goal_hours = 4.0
+
+        last_proj = self.db.get_setting("active_project_id", "")
+        projects = self.db.list_projects()
+        valid_ids = {p["id"] for p in projects}
+        if last_proj in valid_ids:
+            self.select_project(last_proj)
 
     @property
-    def theme(self) -> str:
-        return self.db.get_setting("theme", "dark")
-
-    @theme.setter
-    def theme(self, value: str) -> None:
-        self.db.set_setting("theme", value)
+    def is_rtl(self) -> bool:
+        return self.language == "fa"
 
     @property
-    def accent(self) -> str:
-        return self.db.get_setting("accent", "blue")
+    def direction(self) -> ui.TextDirection:
+        return ui.TextDirection.RTL if self.is_rtl else ui.TextDirection.LTR
 
-    @accent.setter
-    def accent(self, value: str) -> None:
-        self.db.set_setting("accent", value)
+    @property
+    def work_heatmap_color(self) -> ui.Color:
+        return hex_to_color(self.work_heatmap_hex)
 
-    def notify(self, message: str) -> None:
-        self.toast_message = message
+    def set_work_heatmap_color(self, c: ui.Color) -> None:
+        hx = color_to_hex(c)
+        if hx != self.work_heatmap_hex:
+            self.work_heatmap_hex = hx
+            self.db.set_setting("work_heatmap_color", hx)
 
-    def active_project(self) -> Optional[dict]:
+    def set_language(self, lang: str) -> None:
+        code = "fa" if lang == "fa" else "en"
+        if code != self.language:
+            self.language = code
+            self.db.set_setting("language", code)
+
+    def set_theme(self, mode: str) -> None:
+        if mode in ("dark", "light", "system"):
+            self.theme = mode
+            self.db.set_setting("theme", mode)
+
+    def set_accent(self, acc: str) -> None:
+        if acc in ACCENT_MAP:
+            self.accent = acc
+            self.db.set_setting("accent", acc)
+
+    def set_daily_goal_hours(self, hrs: float) -> None:
+        clamped = round(max(0.5, min(16.0, float(hrs))), 1)
+        if clamped != self.daily_goal_hours:
+            self.daily_goal_hours = clamped
+            self.db.set_setting("daily_goal_hours", str(clamped))
+
+    @property
+    def active_project(self) -> Optional[dict[str, Any]]:
         if not self.active_project_id:
             return None
         for p in self.db.list_projects():
@@ -120,18 +150,67 @@ class HibiState:
                 return p
         return None
 
-    def open_project(self, project_id: str) -> None:
-        self.work_timer.stop_and_save()
+    def select_project(self, project_id: str) -> None:
+        if self.timer.running or self.timer.accumulated > 0:
+            self.stop_and_log_work()
         self.active_project_id = project_id
-        self.db.touch_project(project_id)
-        proj = self.active_project()
+        self.selected_note_id = ""
+        self.selected_task_id = ""
+        self.db.set_setting("active_project_id", project_id)
+        if project_id:
+            self.db.touch_project(project_id)
+            self.refresh_git()
+        else:
+            self.git_stats = GitStats()
+
+    def refresh_git(self) -> None:
+        proj = self.active_project
         if proj:
             self.git_stats = inspect_repo(proj["repo_path"])
         else:
-            self.git_stats = GitRepoStats()
-        self.route = "dashboard"
+            self.git_stats = GitStats()
 
-    def refresh_git(self) -> None:
-        proj = self.active_project()
-        if proj:
-            self.git_stats = inspect_repo(proj["repo_path"])
+    # --- Work Time Tracker ---
+    def start_work(self, task_id: str = "", task_title: str = "") -> None:
+        if self.timer.running and self.timer.task_id == task_id:
+            return
+        if self.timer.running or self.timer.accumulated > 0:
+            self.stop_and_log_work()
+        label = task_title or tr(self, "project_work")
+        self.timer = WorkTimer(
+            running=True,
+            task_id=task_id,
+            task_title=label,
+            started_at=time.monotonic(),
+            accumulated=0.0,
+        )
+
+    def pause_work(self) -> None:
+        if self.timer.running:
+            self.timer.accumulated += time.monotonic() - self.timer.started_at
+            self.timer.running = False
+
+    def resume_work(self) -> None:
+        if not self.timer.running:
+            if not self.timer.task_title:
+                self.timer.task_title = tr(self, "project_work")
+            self.timer.started_at = time.monotonic()
+            self.timer.running = True
+
+    def stop_and_log_work(self) -> None:
+        secs = self.timer.elapsed_seconds()
+        if secs > 0 and self.active_project_id:
+            self.db.add_task_work_seconds(self.active_project_id, self.timer.task_id, secs)
+            self.notify(f"{tr(self, 'work_logged')}: {format_duration(secs)}", ui.Tone.SUCCESS)
+        self.timer = WorkTimer()
+
+    def notify(self, message: str, tone: ui.Tone = ui.Tone.ACCENT) -> None:
+        self.pending_toast = (message, tone)
+
+
+def format_duration(seconds: int) -> str:
+    hrs, rem = divmod(max(0, int(seconds)), 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins:02d}m {secs:02d}s"
+    return f"{mins:02d}:{secs:02d}"

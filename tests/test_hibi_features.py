@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+from datetime import date, timedelta
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+import nexa as ui
+
+from hibi.app import render_hibi
+from hibi.db import Database, compute_markdown_checklist, dump_tags, parse_tags
+from hibi.git_info import (
+    git_checkout_branch,
+    git_commit,
+    git_commit_file_diff_pair,
+    git_commit_files,
+    git_create_branch,
+    git_create_tag,
+    git_discard_file,
+    git_file_blame,
+    git_file_diff_pair,
+    git_run_subcommand,
+    git_stage_all,
+    git_stage_file,
+    git_stash_apply,
+    git_stash_drop,
+    git_stash_pop,
+    git_stash_push,
+    git_undo_last_commit,
+    git_unstage_file,
+    inspect_repo,
+)
+from hibi.i18n import join_git_url, split_git_url, tr
+from hibi.state import HibiState, color_to_hex, hex_to_color
+
+
+class HibiUpgradeTests(unittest.TestCase):
+    def test_git_link_prefix_helpers(self) -> None:
+        idx, slug = split_git_url("https://github.com/x017/hibi")
+        self.assertEqual(idx, 0)
+        self.assertEqual(slug, "x017/hibi")
+        self.assertEqual(join_git_url(0, "x017/hibi"), "https://github.com/x017/hibi")
+        # Pasting full URL should never duplicate prefix
+        self.assertEqual(
+            join_git_url(0, "https://github.com/x017/hibi"),
+            "https://github.com/x017/hibi",
+        )
+        self.assertEqual(
+            join_git_url(1, "team/core"),
+            "https://gitlab.com/team/core",
+        )
+
+    def test_markdown_checklist_progress_sync_and_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "test.db")
+            pid = db.add_project("Demo", tmp, "https://github.com/x017/hibi")
+
+            md = (
+                "# Milestone Plan\n"
+                "- [x] Step 1\n"
+                "- [ ] Step 2\n"
+                "- [x] Step 3\n"
+                "- [ ] Step 4\n"
+                "```markdown\n- [x] ignored inside code fence\n```\n"
+            )
+            chk = compute_markdown_checklist(md)
+            self.assertEqual(chk, (2, 4, 50))
+
+            tid = db.add_task(
+                pid,
+                "Ship v2.0",
+                priority="high",
+                due_date="2026-12-15",
+                start_date="2026-12-01",
+                tags=["milestone", "feature"],
+                description=md,
+                is_milestone=True,
+                milestone_label="v2.0",
+            )
+            task = db.get_task(tid)
+            self.assertIsNotNone(task)
+            assert task is not None
+            self.assertTrue(task["is_milestone"])
+            self.assertEqual(task["progress"], 50)
+            self.assertEqual(task["tags_list"], ["milestone", "feature"])
+            self.assertEqual(task["completed"], 0)
+
+            # Check remaining items -> auto 100% and completed!
+            all_done_md = md.replace("- [ ]", "- [x]")
+            db.update_task(tid, description=all_done_md)
+            updated = db.get_task(tid)
+            assert updated is not None
+            self.assertEqual(updated["progress"], 100)
+            self.assertEqual(updated["completed"], 1)
+
+            # Notes with multi-select tags & disk save
+            nid = db.add_note(
+                pid,
+                title="Architecture Guide",
+                folder="Specs",
+                content="# Architecture\n\n- [x] SQLite migrations\n- [ ] Persian RTL\n",
+                tags=["docs", "design"],
+                pinned=True,
+            )
+            saved_md = db.save_note_to_disk(nid, Path(tmp) / "exported_spec.md")
+            self.assertTrue(saved_md.exists())
+            self.assertIn("# Architecture", saved_md.read_text(encoding="utf-8"))
+
+            # Local work hours across multiple projects
+            pid2 = db.add_project("Second", tmp)
+            today = date.today().isoformat()
+            yesterday = (date.today() - timedelta(days=1)).isoformat()
+            db.add_task_work_seconds(pid, tid, 3600, work_date=today)
+            db.add_task_work_seconds(pid2, "", 5400, work_date=today)
+            db.add_task_work_seconds(pid, "", 1800, work_date=yesterday)
+
+            global_map = db.daily_work_map(project_id=None)
+            proj1_map = db.daily_work_map(project_id=pid)
+            self.assertAlmostEqual(global_map[today], 2.5, places=2)
+            self.assertAlmostEqual(proj1_map[today], 1.0, places=2)
+            self.assertAlmostEqual(global_map[yesterday], 0.5, places=2)
+
+    def test_lazygit_operations_on_temp_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["git", "-C", tmp, "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.email", "tester@example.com"], check=True)
+
+            f1 = Path(tmp) / "hello.py"
+            f1.write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+            ok, _ = git_stage_file(tmp, "hello.py")
+            self.assertTrue(ok)
+            ok, _ = git_commit(tmp, "feat: add greet")
+            self.assertTrue(ok)
+
+            # Modify file -> inspect unstaged diff -> stage -> commit
+            f1.write_text("def greet(name='world'):\n    return f'hi {name}'\n", encoding="utf-8")
+            old_t, new_t, lang = git_file_diff_pair(tmp, "hello.py", staged=False)
+            self.assertEqual(lang, "python")
+            self.assertIn("return 'hi'", old_t)
+            self.assertIn("name='world'", new_t)
+
+            # Branch create & checkout
+            ok, _ = git_stage_all(tmp)
+            self.assertTrue(ok)
+            ok, _ = git_commit(tmp, "refactor(core): parameterize greet")
+            self.assertTrue(ok)
+
+            ok, _ = git_create_branch(tmp, "feature/stash-test", checkout=True)
+            self.assertTrue(ok)
+            f1.write_text("# wip\n", encoding="utf-8")
+            ok, _ = git_stash_push(tmp, "wip comment")
+            self.assertTrue(ok)
+
+            stats = inspect_repo(tmp)
+            self.assertTrue(stats.valid)
+            self.assertEqual(stats.branch, "feature/stash-test")
+            self.assertEqual(len(stats.stashes), 1)
+            self.assertGreaterEqual(len(stats.commit_graph_rows), 2)
+            self.assertEqual(stats.commit_graph_rows[0]["parent"][0], 1)
+
+            ok, _ = git_stash_pop(tmp, "stash@{0}")
+            self.assertTrue(ok)
+            ok, _ = git_discard_file(tmp, "hello.py", untracked=False)
+            self.assertTrue(ok)
+
+            ok, _ = git_checkout_branch(tmp, "main")
+            self.assertTrue(ok)
+            ok, _ = git_create_tag(tmp, "v0.1.0", "initial tag")
+            self.assertTrue(ok)
+
+            lines, lc, b_commits, b_lang, _ = git_file_blame(tmp, "hello.py")
+            self.assertEqual(b_lang, "python")
+            self.assertGreaterEqual(len(lines), 2)
+            self.assertEqual(len(lines), len(lc))
+            self.assertGreaterEqual(len(b_commits), 1)
+
+            c_files = git_commit_files(tmp, stats.recent_commits[0].full_sha)
+            self.assertTrue(any(p == "hello.py" for _, p in c_files))
+            co_old, co_new, _ = git_commit_file_diff_pair(tmp, stats.recent_commits[0].full_sha, "hello.py")
+            self.assertTrue(len(co_new) > 0)
+
+            ok, out = git_run_subcommand(tmp, "status -sb")
+            self.assertTrue(ok)
+            self.assertIn("main", out)
+
+            ok, _ = git_undo_last_commit(tmp)
+            self.assertTrue(ok)
+            ok, _ = git_unstage_file(tmp, "hello.py")
+            self.assertTrue(ok)
+
+    def test_headless_render_all_views_and_persian_rtl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "ui_test.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("hibi", repo_root, "https://github.com/x017/hibi")
+            db.add_task(
+                pid,
+                "Complete LazyGit & Node Editor",
+                priority="high",
+                due_date=date.today().isoformat(),
+                tags=["feature", "milestone"],
+                description="- [x] Commit graph\n- [x] Node editor\n- [ ] Verify screenshots\n",
+                is_milestone=True,
+                milestone_label="v1.4",
+            )
+            db.add_note(
+                pid,
+                title="Hibi Design Spec",
+                folder="Architecture",
+                content="# Hibi Design\n\n## Goals\n- [x] Clean UI\n- [ ] Ship v2\n",
+                tags=["docs", "design"],
+                pinned=True,
+            )
+            db.add_task_work_seconds(pid, "", 7200, work_date=date.today().isoformat())
+
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.work_heatmap_hex = color_to_hex(hex_to_color("#10b981"))
+
+            app = ui.App("Hibi Headless Verify", width=1320, height=860, headless=True)
+            try:
+                # Cycle through Startup, Dashboard, all 4 Task tabs, all 5 Git tabs, all 3 Notes modes, Settings, Command Palette, and Persian RTL
+                scenarios = [
+                    ("en", "dashboard", 0, 0, 1, False),
+                    ("en", "tasks", 0, 0, 1, False),
+                    ("en", "tasks", 1, 0, 1, False),
+                    ("en", "tasks", 2, 0, 1, False),
+                    ("en", "tasks", 3, 0, 1, False),
+                    ("en", "git", 0, 0, 1, False),
+                    ("en", "git", 0, 1, 1, False),
+                    ("en", "git", 0, 2, 1, False),
+                    ("en", "git", 0, 3, 1, False),
+                    ("en", "git", 0, 4, 1, False),
+                    ("en", "notes", 0, 0, 1, False),
+                    ("en", "notes", 0, 0, 2, False),
+                    ("en", "settings", 0, 0, 1, False),
+                    ("en", "dashboard", 0, 0, 1, True),
+                    ("fa", "dashboard", 0, 0, 1, False),
+                ]
+                for lang, view, t_tab, g_tab, n_mode, palette in scenarios:
+                    state.set_language(lang)
+                    state.current_view = view
+                    state.tasks_tab = t_tab
+                    state.git_tab = g_tab
+                    state.notes_mode = n_mode
+                    state.cmd_palette_open = palette
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+
+                # Also verify Startup screen
+                state.select_project("")
+                state.set_language("en")
+                self.assertEqual(tr(state, "work_time"), "Work Time")
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                app.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

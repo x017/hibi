@@ -1,78 +1,102 @@
 from __future__ import annotations
 
+from datetime import date
 import nexa as ui
 
-from hibi.state import HibiState
+from ..models import Goal, new_id
 
 
-class GoalsViewState:
-    def __init__(self) -> None:
-        self.tab: int = 0  # 0 = Active, 1 = Completed
-        self.new_title: str = ""
-        self.new_category: str = "Personal"
-        self.new_target: str = ""
-        self.milestone_inputs: dict[str, str] = {}
+_title = ""
+_desc = ""
+_deadline_date: ui.Date = ui.Date.today()
+_unit = "%"
+_target = 100.0
 
 
-_gv = GoalsViewState()
+def draw_goals(state) -> None:
+    global _title, _desc, _deadline_date, _unit, _target
 
+    goals = state.data.goals
 
-def draw_goals(state: HibiState) -> None:
-    with ui.column(gap=14, pad=20):
-        with ui.row(justify=ui.Justify.BETWEEN, align=ui.Align.CENTER):
-            with ui.column(gap=2):
-                ui.text("Goals", size=22)
-                ui.text("Define personal objectives and track milestones.")
-            _gv.tab = ui.tabs("goals_tabs", ["Active Goals", "Completed Goals"], _gv.tab)
+    with ui.scroll("goals_scroll", width=ui.FILL, height=ui.FILL):
+        with ui.column(width=ui.FILL, pad=24, gap=20):
+            with ui.column(gap=4):
+                ui.heading("Goals", level=1)
+                ui.muted("Set measurable milestones and track steady daily progress.")
 
-        with ui.card(pad=12):
-            with ui.row(gap=8, align=ui.Align.CENTER):
-                _gv.new_title = ui.input("new_goal_title", _gv.new_title, placeholder="New goal title...")
-                submitted = ui.submitted()
-                _gv.new_category = ui.input("new_goal_cat", _gv.new_category, placeholder="Category", width=130)
-                _gv.new_target = ui.input("new_goal_date", _gv.new_target, placeholder="Target YYYY-MM-DD", width=150)
-                if (ui.button("Add Goal", icon=ui.Icon.PLUS) or submitted) and _gv.new_title.strip():
-                    state.add_goal(_gv.new_title, category=_gv.new_category, target_date=_gv.new_target)
-                    _gv.new_title = ""
-                    _gv.new_target = ""
+            with ui.card(width=ui.FILL, pad=18, gap=12):
+                ui.heading("New Goal", level=3)
+                with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+                    _title = ui.input("goal_title", _title, placeholder="Goal title...", clearable=True, width=ui.GROW())
+                    _deadline_date = ui.date_picker("goal_deadline_dp", _deadline_date, width=165)
+                with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+                    _desc = ui.input("goal_desc", _desc, placeholder="Why this matters (optional)...", width=ui.GROW())
+                    _target = ui.number("goal_target", _target, 1.0, 10000.0, step=1.0, width=110)
+                    _unit = ui.input("goal_unit", _unit, placeholder="Unit (%, hrs, pages)", width=120)
+                    if ui.button("Create Goal", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.PRIMARY):
+                        if _title.strip():
+                            iso_dl = date(int(_deadline_date.year), int(_deadline_date.month), int(_deadline_date.day)).isoformat()
+                            goals.insert(
+                                0,
+                                Goal(
+                                    id=new_id(),
+                                    title=_title.strip(),
+                                    description=_desc.strip(),
+                                    target=max(1.0, float(_target)),
+                                    current=0.0,
+                                    unit=_unit.strip() or "%",
+                                    deadline=iso_dl,
+                                ),
+                            )
+                            _title = ""
+                            _desc = ""
+                            state.save()
+                            state.notify("Goal created", ui.Tone.SUCCESS)
 
-        goals = [g for g in state.data.goals if (g.completed if _gv.tab == 1 else not g.completed)]
-        if not goals:
-            with ui.card(pad=24):
-                ui.text("No goals in this view.")
-            return
+            if not goals:
+                ui.empty_state(
+                    "No goals yet",
+                    description="Define a target above to start tracking long-term progress.",
+                    icon=ui.Icon.AWARD,
+                )
+            else:
+                for idx, g in enumerate(list(goals)):
+                    ratio = min(1.0, max(0.0, g.current / g.target)) if g.target > 0 else 0.0
+                    with ui.id_scope(f"goal_{g.id}"):
+                        with ui.card(width=ui.FILL, pad=18, gap=12):
+                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                                with ui.column(gap=2, width=ui.GROW()):
+                                    with ui.row(gap=8, align=ui.Align.CENTER):
+                                        ui.heading(g.title, level=3)
+                                        ui.badge(
+                                            f"{g.current:g} / {g.target:g} {g.unit}",
+                                            tone=ui.Tone.SUCCESS if ratio >= 1.0 else ui.Tone.ACCENT,
+                                        )
+                                        if g.deadline:
+                                            ui.muted(f"Target date: {g.deadline}")
+                                    if g.description:
+                                        ui.muted(g.description)
 
-        with ui.column(gap=12):
-            for g in goals:
-                with ui.id_scope(f"goal_{g.id}"):
-                    with ui.card(pad=16):
-                        with ui.column(gap=10):
-                            with ui.row(justify=ui.Justify.BETWEEN, align=ui.Align.CENTER):
-                                with ui.row(gap=8, align=ui.Align.CENTER):
-                                    ui.text(g.title, size=16)
-                                    ui.badge(g.category, tone=ui.Tone.NEUTRAL)
-                                    if g.target_date:
-                                        ui.text(f"Target: {g.target_date}", size=12)
-                                with ui.row(gap=8, align=ui.Align.CENTER):
-                                    ui.badge(f"{g.progress}%", tone=ui.Tone.SUCCESS if g.completed else ui.Tone.ACCENT)
-                                    if ui.button("", icon=ui.Icon.TRASH, ):
-                                        state.delete_goal(g.id)
-                                        return
+                                if ui.confirm_button("Delete", confirm_label="Confirm?"):
+                                    goals.pop(idx)
+                                    state.save()
 
-                            ui.progress(g.progress / 100.0, tone=ui.Tone.SUCCESS if g.completed else ui.Tone.ACCENT)
+                            ui.progress(
+                                ratio,
+                                width=ui.FILL,
+                                show_value=True,
+                                tone=ui.Tone.SUCCESS if ratio >= 1.0 else ui.Tone.ACCENT,
+                            )
 
-                            if g.milestones:
-                                with ui.column(gap=4):
-                                    for m in g.milestones:
-                                        with ui.id_scope(f"ms_{m.id}"):
-                                            checked = ui.checkbox(m.title, m.completed)
-                                            if checked != m.completed:
-                                                state.toggle_milestone(g.id, m.id)
-
-                            ms_text = _gv.milestone_inputs.get(g.id, "")
-                            with ui.row(gap=8, align=ui.Align.CENTER):
-                                ms_text = ui.input(f"add_ms_{g.id}", ms_text, placeholder="Add milestone...")
-                                _gv.milestone_inputs[g.id] = ms_text
-                                if (ui.button("Add", ) or ui.submitted()) and ms_text.strip():
-                                    state.add_milestone(g.id, ms_text)
-                                    _gv.milestone_inputs[g.id] = ""
+                            new_val = ui.slider(
+                                "Progress",
+                                g.current,
+                                0.0,
+                                max(1.0, g.target),
+                                step=1.0 if g.target >= 10 else 0.1,
+                                show_value=True,
+                                width=ui.FILL,
+                            )
+                            if abs(new_val - g.current) > 1e-6:
+                                g.current = round(new_val, 2)
+                                state.save()
