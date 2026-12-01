@@ -152,6 +152,7 @@ class Database:
                 work_seconds INTEGER NOT NULL DEFAULT 0,
                 start_offset_days INTEGER NOT NULL DEFAULT 0,
                 duration_days INTEGER NOT NULL DEFAULT 3,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -199,6 +200,7 @@ class Database:
         self._ensure_column("tasks", "is_milestone", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("tasks", "milestone_label", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("tasks", "start_date", "TEXT NOT NULL DEFAULT ''")
+        self._ensure_column("tasks", "sort_order", "INTEGER NOT NULL DEFAULT 0")
 
         self._ensure_column("notes", "tags", "TEXT NOT NULL DEFAULT '[]'")
         self._ensure_column("notes", "pinned", "INTEGER NOT NULL DEFAULT 0")
@@ -506,6 +508,22 @@ class Database:
         elif col in ("backlog", "todo") and prog == 100:
             prog = 0
         self.update_task(task_id, col=col, completed=done, progress=prog)
+
+    def reorder_kanban_card(self, project_id: str, task_id: str, target_col: str, to_index: int) -> None:
+        self.move_task_column(task_id, target_col)
+        rows = self.conn.execute(
+            """SELECT id FROM tasks
+               WHERE project_id = ? AND col = ?
+               ORDER BY CASE WHEN sort_order > 0 THEN 0 ELSE 1 END ASC,
+                        sort_order ASC, is_milestone DESC, created_at DESC""",
+            (project_id, target_col),
+        ).fetchall()
+        ordered_ids = [str(r["id"]) for r in rows if str(r["id"]) != task_id]
+        insert_at = max(0, min(int(to_index), len(ordered_ids)))
+        ordered_ids.insert(insert_at, task_id)
+        for idx, tid in enumerate(ordered_ids, start=1):
+            self.conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ?", (idx, tid))
+        self.conn.commit()
 
     def add_task_work_seconds(self, project_id: str, task_id: str, seconds: int, work_date: Optional[str] = None) -> None:
         if seconds <= 0:

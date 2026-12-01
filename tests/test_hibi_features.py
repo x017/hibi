@@ -219,42 +219,97 @@ class HibiUpgradeTests(unittest.TestCase):
             state.select_project(pid)
             state.work_heatmap_hex = color_to_hex(hex_to_color("#10b981"))
 
-            app = ui.App("Hibi Headless Verify", width=1320, height=860, headless=True)
-            try:
-                # Cycle through Startup, Dashboard, all 4 Task tabs, all 5 Git tabs, all 3 Notes modes, Settings, Command Palette, and Persian RTL
-                scenarios = [
-                    ("en", "dashboard", 0, 0, 1, False),
-                    ("en", "tasks", 0, 0, 1, False),
-                    ("en", "tasks", 1, 0, 1, False),
-                    ("en", "tasks", 2, 0, 1, False),
-                    ("en", "tasks", 3, 0, 1, False),
-                    ("en", "git", 0, 0, 1, False),
-                    ("en", "git", 0, 1, 1, False),
-                    ("en", "git", 0, 2, 1, False),
-                    ("en", "git", 0, 3, 1, False),
-                    ("en", "git", 0, 4, 1, False),
-                    ("en", "notes", 0, 0, 1, False),
-                    ("en", "notes", 0, 0, 2, False),
-                    ("en", "settings", 0, 0, 1, False),
-                    ("en", "dashboard", 0, 0, 1, True),
-                    ("fa", "dashboard", 0, 0, 1, False),
-                ]
-                for lang, view, t_tab, g_tab, n_mode, palette in scenarios:
-                    state.set_language(lang)
-                    state.current_view = view
-                    state.tasks_tab = t_tab
-                    state.git_tab = g_tab
-                    state.notes_mode = n_mode
-                    state.cmd_palette_open = palette
-                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            def run_frames(st: HibiState) -> None:
+                app = ui.App("Hibi Headless Verify", width=1320, height=860, theme=ui.ThemeMode.DARK, headless=True)
+                try:
+                    app.run(lambda ctx: render_hibi(ctx, st, app=app), max_frames=2)
+                finally:
+                    app.close()
 
-                # Also verify Startup screen
-                state.select_project("")
-                state.set_language("en")
-                self.assertEqual(tr(state, "work_time"), "Work Time")
-                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            # Cycle through Startup, Dashboard, all 4 Task tabs, all 5 Git tabs, all 3 Notes modes, Settings, Command Palette, and Persian RTL
+            scenarios = [
+                ("en", "dashboard", 0, 0, 1, False),
+                ("en", "tasks", 0, 0, 1, False),
+                ("en", "tasks", 1, 0, 1, False),
+                ("en", "tasks", 2, 0, 1, False),
+                ("en", "tasks", 3, 0, 1, False),
+                ("en", "git", 0, 0, 1, False),
+                ("en", "git", 0, 1, 1, False),
+                ("en", "git", 0, 2, 1, False),
+                ("en", "git", 0, 3, 1, False),
+                ("en", "git", 0, 4, 1, False),
+                ("en", "notes", 0, 0, 0, False),
+                ("en", "notes", 0, 0, 1, False),
+                ("en", "notes", 0, 0, 2, False),
+                ("en", "settings", 0, 0, 1, False),
+                ("en", "dashboard", 0, 0, 1, True),
+                ("fa", "dashboard", 0, 0, 1, False),
+                ("fa", "tasks", 1, 0, 1, False),
+            ]
+            for lang, view, t_tab, g_tab, n_mode, palette in scenarios:
+                state.set_language(lang)
+                state.current_view = view
+                state.tasks_tab = t_tab
+                state.git_tab = g_tab
+                state.notes_mode = n_mode
+                state.cmd_palette_open = palette
+                run_frames(state)
+
+            # Also verify Startup screen
+            state.select_project("")
+            state.set_language("en")
+            self.assertEqual(tr(state, "work_time"), "Work Time")
+            run_frames(state)
+
+    def test_kanban_board_reorder_and_render(self) -> None:
+        import hibi.views.tasks as tasks_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "kanban_test.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("hibi-kb", repo_root)
+
+            t_backlog = db.add_task(pid, "Backlog spec", col="backlog", priority="low", tags=["docs"])
+            t_todo_1 = db.add_task(pid, "First Todo", col="todo", priority="medium", tags=["feature"])
+            t_todo_2 = db.add_task(
+                pid,
+                "Milestone Todo",
+                col="todo",
+                priority="high",
+                tags=["milestone", "urgent"],
+                description="- [x] Design\n- [ ] Ship\n",
+                is_milestone=True,
+                milestone_label="v2.1",
+            )
+            t_prog = db.add_task(pid, "Active Build", col="in_progress", priority="high")
+            t_rev = db.add_task(pid, "PR Review", col="review", priority="medium")
+            t_done = db.add_task(pid, "Initial Setup", col="done", priority="low")
+
+            # Verify within-column reordering & cross-column move
+            db.reorder_kanban_card(pid, t_todo_1, "todo", 0)
+            db.reorder_kanban_card(pid, t_todo_2, "in_progress", 0)
+            moved = db.get_task(t_todo_2)
+            self.assertIsNotNone(moved)
+            self.assertEqual(moved["col"], "in_progress")
+
+            db.reorder_kanban_card(pid, t_prog, "done", 0)
+            done_task = db.get_task(t_prog)
+            self.assertEqual(done_task["col"], "done")
+            self.assertEqual(done_task["completed"], 1)
+
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "tasks"
+            state.tasks_tab = 1
+            tasks_mod._kb_quick_col = "in_progress"
+
+            app = ui.App("Kanban Render Test", width=1360, height=880, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
             finally:
+                tasks_mod._kb_quick_col = ""
                 app.close()
+            self.assertEqual(len({t_backlog, t_todo_1, t_todo_2, t_prog, t_rev, t_done}), 6)
 
 
 if __name__ == "__main__":

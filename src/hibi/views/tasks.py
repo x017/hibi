@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import zlib
 import nexa as ui
 
 from ..db import parse_iso_date
@@ -23,9 +24,26 @@ KANBAN_COLS: list[tuple[str, str]] = [
     ("done", "Done"),
 ]
 
+KANBAN_COL_FA: dict[str, str] = {
+    "backlog": "پشتوانه",
+    "todo": "برای انجام",
+    "in_progress": "در حال انجام",
+    "review": "بازبینی",
+    "done": "انجام‌شده",
+}
+
+KANBAN_COL_DOTS: dict[str, str] = {
+    "backlog": "#64748b",
+    "todo": "#3b82f6",
+    "in_progress": "#f59e0b",
+    "review": "#a855f7",
+    "done": "#10b981",
+}
+
 
 _new_title: str = ""
 _new_prio_idx: int = 1
+_new_col_idx: int = 1
 _new_cat: str = "General"
 _new_has_due: bool = True
 _new_due_date: ui.Date = ui.Date.today()
@@ -35,6 +53,10 @@ _new_tag_selected: list[bool] = []
 _search_q: str = ""
 _filter_idx: int = 0          # 0=All, 1=Pending, 2=Completed, 3=Milestones
 _filter_tag_selected: list[bool] = []
+
+_kb_milestones_only: bool = False
+_kb_quick_col: str = ""
+_kb_quick_title: str = ""
 
 _insp_task_id: str = ""
 _insp_title: str = ""
@@ -79,8 +101,22 @@ def _load_inspector(task: dict) -> None:
     _insp_md = task.get("description") or ""
 
 
+def _kanban_col_label(state: HibiState, col_key: str, en_label: str) -> str:
+    if state.language == "fa":
+        return KANBAN_COL_FA.get(col_key, en_label)
+    return en_label
+
+
+def _task_card_int_id(task_id: str, used: set[int]) -> int:
+    cid = (zlib.crc32(task_id.encode("utf-8")) & 0x3FFFFFFF) or 1
+    while cid in used:
+        cid = (cid + 1) & 0x3FFFFFFF or 1
+    used.add(cid)
+    return cid
+
+
 def draw_tasks(state: HibiState) -> None:
-    global _new_title, _new_prio_idx, _new_cat, _new_has_due, _new_due_date
+    global _new_title, _new_prio_idx, _new_col_idx, _new_cat, _new_has_due, _new_due_date
     global _new_is_milestone, _new_tag_selected
     global _search_q, _filter_idx, _filter_tag_selected
     global _insp_task_id, _insp_title, _insp_cat, _insp_ms_label, _insp_md
@@ -141,8 +177,10 @@ def draw_tasks(state: HibiState) -> None:
                 )
                 with ui.id_scope("new_task_ms_scope"):
                     _new_is_milestone = ui.chip(f"★ {tr(state, 'milestone')}", _new_is_milestone)
-                _new_prio_idx = ui.select("new_task_prio", ["Low", "Medium", "High"], _new_prio_idx, width=105)
-                _new_cat = ui.input("new_task_cat", _new_cat, placeholder="Category", width=115)
+                col_labels_ui = [_kanban_col_label(state, k, lbl) for k, lbl in KANBAN_COLS]
+                _new_col_idx = ui.select("new_task_col", col_labels_ui, _new_col_idx, width=118)
+                _new_prio_idx = ui.select("new_task_prio", ["Low", "Medium", "High"], _new_prio_idx, width=98)
+                _new_cat = ui.input("new_task_cat", _new_cat, placeholder="Category", width=110)
 
                 if ui.button(tr(state, "add_task"), icon=ui.Icon.PLUS, variant=ui.ButtonVariant.PRIMARY):
                     if _new_title.strip():
@@ -150,6 +188,7 @@ def draw_tasks(state: HibiState) -> None:
                         if _new_is_milestone and "milestone" not in chosen_tags:
                             chosen_tags.append("milestone")
                         due_str = _ui_to_iso(_new_due_date) if _new_has_due else ""
+                        target_col = KANBAN_COLS[_new_col_idx][0] if 0 <= _new_col_idx < len(KANBAN_COLS) else "todo"
                         starter_md = (
                             f"### {_new_title.strip()}\n- [ ] Define scope\n- [ ] Implement & verify\n"
                             if _new_is_milestone
@@ -161,6 +200,7 @@ def draw_tasks(state: HibiState) -> None:
                             priority=PRIORITIES[_new_prio_idx],
                             due_date=due_str,
                             category=_new_cat,
+                            col=target_col,
                             tags=chosen_tags,
                             description=starter_md,
                             is_milestone=_new_is_milestone,
@@ -200,7 +240,7 @@ def draw_tasks(state: HibiState) -> None:
         if state.tasks_tab == 0:
             _draw_todo_and_inspector(state, tasks, all_tags)
         elif state.tasks_tab == 1:
-            _draw_kanban_tab(state, tasks)
+            _draw_kanban_tab(state, tasks, all_tags)
         elif state.tasks_tab == 2:
             _draw_gantt_tab(state, tasks)
         else:
@@ -589,36 +629,258 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
     _split_ratio = sp.ratio
 
 
-def _draw_kanban_tab(state: HibiState, tasks: list[dict]) -> None:
-    by_col: dict[str, list[dict]] = {k: [] for k, _ in KANBAN_COLS}
+def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -> None:
+    global _search_q, _filter_tag_selected, _kb_milestones_only
+    global _kb_quick_col, _kb_quick_title, _new_title, _new_is_milestone, _new_tag_selected
+
+    proj = state.active_project
+    if not proj:
+        return
+    pid = proj["id"]
+
+    # --- Kanban Filter & Hint Bar ---
+    with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+        _search_q = ui.search(
+            "kb_search",
+            _search_q,
+            placeholder="Search board cards, categories, or tags...",
+            width=270,
+        )
+        with ui.id_scope("kb_ms_filter_chip"):
+            _kb_milestones_only = ui.chip(f"★ {tr(state, 'milestones_only')}", _kb_milestones_only)
+
+        _filter_tag_selected = ui.multi_select(
+            "kb_filter_tags_ms",
+            all_tags,
+            _filter_tag_selected,
+            placeholder="Filter by tags...",
+            max_chips=2,
+            width=250,
+        )
+        ui.spacer()
+        ui.muted("Drag cards across columns · Click + on any column header to add")
+
+    active_tag_filter = {tg for tg, flg in zip(all_tags, _filter_tag_selected) if flg}
+    q = _search_q.strip().lower()
+
+    filtered_tasks: list[dict] = []
     for t in tasks:
+        if _kb_milestones_only and not t["is_milestone"]:
+            continue
+        if active_tag_filter and not active_tag_filter.issubset(set(t["tags_list"])):
+            continue
+        if q:
+            hay = f"{t['title']} {t['category']} {t.get('description', '')} {' '.join(t['tags_list'])}".lower()
+            if q not in hay:
+                continue
+        filtered_tasks.append(t)
+
+    by_col: dict[str, list[dict]] = {k: [] for k, _ in KANBAN_COLS}
+    for t in filtered_tasks:
         ck = t["col"] if t["col"] in by_col else ("done" if t["completed"] else "todo")
         by_col[ck].append(t)
 
-    with ui.kanban("hibi_kanban") as kb:
-        for col_key, col_label in KANBAN_COLS:
-            col_tasks = by_col[col_key]
-            with kb.column(col_label, count=len(col_tasks)) as col:
-                if col:
+    for ck in by_col:
+        by_col[ck].sort(
+            key=lambda x: (
+                0 if int(x.get("sort_order", 0)) > 0 else 1,
+                int(x.get("sort_order", 0)),
+                0 if x["is_milestone"] else 1,
+            )
+        )
+
+    used_card_ids: set[int] = set()
+    int_to_task: dict[int, dict] = {}
+    deferred_action: tuple[str, str, str] | None = None
+
+    with ui.scroll("kanban_board_vscroll", width=ui.FILL, height=ui.GROW()):
+        with ui.kanban("hibi_kanban") as kb:
+            for col_idx, (col_key, col_en) in enumerate(KANBAN_COLS):
+                col_label = _kanban_col_label(state, col_key, col_en)
+                col_tasks = by_col[col_key]
+                with kb.column(
+                    col_label,
+                    len(col_tasks),
+                    dot=KANBAN_COL_DOTS.get(col_key, "#3b82f6"),
+                    width=204.0,
+                ) as col:
+                    if col.add_clicked:
+                        if _new_title.strip():
+                            chosen_tags = [tag for tag, sel in zip(all_tags, _new_tag_selected) if sel]
+                            due_str = _ui_to_iso(_new_due_date) if _new_has_due else ""
+                            tid = state.db.add_task(
+                                pid,
+                                _new_title.strip(),
+                                priority=PRIORITIES[_new_prio_idx],
+                                due_date=due_str,
+                                category=_new_cat,
+                                col=col_key,
+                                tags=chosen_tags,
+                                is_milestone=_new_is_milestone,
+                                milestone_label="Milestone" if _new_is_milestone else "",
+                            )
+                            _new_title = ""
+                            _new_is_milestone = False
+                            _new_tag_selected = [False] * len(all_tags)
+                            created = state.db.get_task(tid)
+                            if created:
+                                _load_inspector(created)
+                            state.notify(f"Added to {col_label}", ui.Tone.SUCCESS)
+                        else:
+                            _kb_quick_col = "" if _kb_quick_col == col_key else col_key
+                            _kb_quick_title = ""
+
+                    if _kb_quick_col == col_key:
+                        with ui.card(id=f"kb_quick_{col_key}", width=ui.FILL, pad=8, gap=6):
+                            _kb_quick_title = ui.input(
+                                f"kb_q_in_{col_key}",
+                                _kb_quick_title,
+                                placeholder=f"New card in {col_label}...",
+                                width=ui.FILL,
+                            )
+                            with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
+                                with ui.id_scope(f"kb_q_btns_{col_key}"):
+                                    if ui.button("Add", icon=ui.Icon.PLUS, size=ui.ControlSize.SM, variant=ui.ButtonVariant.PRIMARY):
+                                        if _kb_quick_title.strip():
+                                            tid = state.db.add_task(
+                                                pid,
+                                                _kb_quick_title.strip(),
+                                                priority=PRIORITIES[_new_prio_idx],
+                                                category=_new_cat,
+                                                col=col_key,
+                                            )
+                                            created = state.db.get_task(tid)
+                                            if created:
+                                                _load_inspector(created)
+                                            _kb_quick_title = ""
+                                            _kb_quick_col = ""
+                                            state.notify(f"Added to {col_label}", ui.Tone.SUCCESS)
+                                    if ui.button("Cancel", size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
+                                        _kb_quick_col = ""
+                                        _kb_quick_title = ""
+
                     for t in col_tasks:
-                        tag_str = " ".join(f"#{tg}" for tg in t["tags_list"][:2])
-                        sub_tag = f"{t['progress']}% · {tag_str}" if tag_str else f"{t['progress']}% · {t['category']}"
-                        card_title = f"{'★ ' if t['is_milestone'] else ''}{t['title']}"
-                        clicked = kb.card(
-                            t["id"],
-                            card_title,
-                            tag=sub_tag,
-                            tone=ui.Tone.WARNING if t["is_milestone"] else PRIORITY_TONES.get(t["priority"], ui.Tone.NEUTRAL),
+                        cid = _task_card_int_id(t["id"], used_card_ids)
+                        int_to_task[cid] = t
+                        is_working = state.timer.task_id == t["id"] and (
+                            state.timer.running or state.timer.accumulated > 0
                         )
-                        if clicked:
+                        chk = t.get("checklist")
+
+                        with kb.card(cid) as card_scope:
+                            with ui.row(width=ui.FILL, gap=4, align=ui.Align.CENTER, wrap=True):
+                                if t["is_milestone"]:
+                                    ui.badge(
+                                        f"★ {t['milestone_label'] or tr(state, 'milestone')}",
+                                        tone=ui.Tone.WARNING,
+                                    )
+                                ui.badge(
+                                    t["priority"].upper(),
+                                    tone=PRIORITY_TONES.get(t["priority"], ui.Tone.NEUTRAL),
+                                )
+                                ui.spacer()
+                                if chk is not None:
+                                    ui.muted(f"{chk[0]}/{chk[1]}")
+                                else:
+                                    ui.muted(f"{t['progress']}%")
+
+                            ui.label(t["title"])
+
+                            meta_bits: list[str] = []
+                            if t.get("category"):
+                                meta_bits.append(str(t["category"]))
+                            if t.get("due_date"):
+                                meta_bits.append(str(t["due_date"]))
+                            if int(t.get("work_seconds", 0)) > 0:
+                                meta_bits.append(format_duration(int(t["work_seconds"])))
+                            if meta_bits:
+                                ui.muted(" · ".join(meta_bits))
+
+                            if t["tags_list"]:
+                                with ui.row(width=ui.FILL, gap=4, wrap=True):
+                                    for tg in t["tags_list"][:3]:
+                                        ui.badge(f"#{tg}", tone=ui.Tone.ACCENT)
+
+                            ui.progress(
+                                t["progress"] / 100.0,
+                                width=ui.FILL,
+                                tone=ui.Tone.SUCCESS
+                                if t["completed"]
+                                else (ui.Tone.WARNING if t["is_milestone"] else ui.Tone.ACCENT),
+                            )
+
+                            action_triggered = False
+                            with ui.row(width=ui.FILL, gap=4, align=ui.Align.CENTER):
+                                with ui.id_scope(f"kbc_act_{t['id']}"):
+                                    if ui.icon_button(
+                                        ui.Icon.CHEVRON_LEFT,
+                                        size=ui.ControlSize.SM,
+                                        disabled=(col_idx == 0),
+                                        tooltip="Move to previous column",
+                                    ):
+                                        deferred_action = ("move", t["id"], KANBAN_COLS[col_idx - 1][0])
+                                        action_triggered = True
+                                    if ui.icon_button(
+                                        ui.Icon.CHEVRON_RIGHT,
+                                        size=ui.ControlSize.SM,
+                                        disabled=(col_idx == len(KANBAN_COLS) - 1),
+                                        tooltip="Move to next column",
+                                    ):
+                                        deferred_action = ("move", t["id"], KANBAN_COLS[col_idx + 1][0])
+                                        action_triggered = True
+
+                                    if is_working:
+                                        if ui.icon_button(
+                                            ui.Icon.SQUARE,
+                                            size=ui.ControlSize.SM,
+                                            variant=ui.ButtonVariant.PRIMARY,
+                                            tooltip="Stop & log Work Time",
+                                        ):
+                                            deferred_action = ("stop_work", t["id"], "")
+                                            action_triggered = True
+                                    else:
+                                        if ui.icon_button(
+                                            ui.Icon.PLAY,
+                                            size=ui.ControlSize.SM,
+                                            tooltip="Start Work Time on card",
+                                        ):
+                                            deferred_action = ("start_work", t["id"], t["title"])
+                                            action_triggered = True
+
+                                    ui.spacer()
+                                    if ui.icon_button(
+                                        ui.Icon.SLIDERS_HORIZONTAL,
+                                        size=ui.ControlSize.SM,
+                                        tooltip="Inspect task & Markdown checklist",
+                                    ):
+                                        deferred_action = ("inspect", t["id"], "")
+                                        action_triggered = True
+
+                        if card_scope.clicked and not action_triggered:
                             _load_inspector(t)
-                            state.tasks_tab = 0
 
     if kb.move is not None:
         mv = kb.move
-        if 0 <= mv.to_column < len(KANBAN_COLS):
-            target_col_key = KANBAN_COLS[mv.to_column][0]
-            state.db.move_task_column(mv.card_id, target_col_key)
+        moved_task = int_to_task.get(mv.card)
+        if moved_task is not None and 0 <= mv.to_column < len(KANBAN_COLS):
+            target_col_key, target_col_en = KANBAN_COLS[mv.to_column]
+            state.db.reorder_kanban_card(pid, moved_task["id"], target_col_key, mv.to_index)
+            if mv.from_column != mv.to_column:
+                target_lbl = _kanban_col_label(state, target_col_key, target_col_en)
+                state.notify(f"Moved to {target_lbl}", ui.Tone.INFO)
+    elif deferred_action is not None:
+        kind, act_tid, extra = deferred_action
+        if kind == "move":
+            state.db.move_task_column(act_tid, extra)
+        elif kind == "stop_work":
+            state.stop_and_log_work()
+        elif kind == "start_work":
+            state.start_work(act_tid, extra)
+        elif kind == "inspect":
+            matched = next((x for x in tasks if x["id"] == act_tid), None)
+            if matched:
+                _load_inspector(matched)
+                state.tasks_tab = 0
 
 
 def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
