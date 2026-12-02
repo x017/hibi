@@ -7,7 +7,7 @@ from pathlib import Path
 import nexa as ui
 
 from ..db import DEFAULT_TAGS, parse_tags
-from ..i18n import GIT_LINK_PREFIXES, join_git_url, locale_manager, split_git_url, tr
+from ..i18n import GIT_LINK_PREFIXES, join_git_url, locale_manager, rtl_input, split_git_url, tr
 from ..state import (
     ACCENT_MAP,
     WORK_HEATMAP_PRESETS,
@@ -194,7 +194,7 @@ def draw_settings(state: HibiState) -> None:
                             with ui.column(width=ui.FILL, gap=14):
                                 with ui.column(width=ui.FILL, gap=6):
                                     ui.label("Project Display Name")
-                                    _proj_name_buf = ui.input("st_proj_name", _proj_name_buf, width=ui.FILL)
+                                    _proj_name_buf = rtl_input("st_proj_name", _proj_name_buf, width=ui.FILL)
 
                                 with ui.column(width=ui.FILL, gap=6):
                                     ui.label(tr(state, "git_link"))
@@ -205,7 +205,7 @@ def draw_settings(state: HibiState) -> None:
                                             _proj_host_idx,
                                             width=140,
                                         )
-                                        _proj_slug_buf = ui.input(
+                                        _proj_slug_buf = rtl_input(
                                             "st_proj_slug",
                                             _proj_slug_buf,
                                             prefix=GIT_LINK_PREFIXES[_proj_host_idx],
@@ -235,7 +235,7 @@ def draw_settings(state: HibiState) -> None:
                         ui.separator()
 
                         with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
-                            _new_tag_name = ui.input(
+                            _new_tag_name = rtl_input(
                                 "st_new_tag_in",
                                 _new_tag_name,
                                 placeholder="Create a new tag (e.g. release-v2, frontend)...",

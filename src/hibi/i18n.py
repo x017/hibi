@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import struct
+import weakref
 from typing import Any
+
 import nexa as ui
 from nexa import fonts
+from nexa._context_var import get_current_ui
 
 
 EN_MONTHS = [
@@ -22,6 +26,21 @@ FA_MONTHS_SHORT = ["ژان", "فور", "مار", "آور", "مه", "ژوئن", "
 FA_WEEKDAYS = ["یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه"]
 FA_WEEKDAYS_SHORT = ["یکش", "دوش", "سه‌ش", "چهار", "پنج", "جمعه", "شنبه"]
 FA_WEEKDAYS_MIN = ["ی", "د", "س", "چ", "پ", "ج", "ش"]
+
+
+PREFERRED_RTL_FAMILIES: tuple[str, ...] = (
+    "Vazirmatn",
+    "Vazir",
+    "Sahel",
+    "IRANSans",
+    "Shabnam",
+    "Noto Sans Arabic",
+    "Noto Naskh Arabic",
+    "Tahoma",
+    "SF Arabic",
+    "Arial",
+    "DejaVu Sans",
+)
 
 
 GIT_LINK_PREFIXES: list[str] = [
@@ -77,9 +96,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "Git Workbench",
         "nav_notes": "Notes Studio",
         "nav_settings": "Settings",
-        "lazygit": "LazyGit Workbench",
-        "commit_graph": "Commit Graph",
-        "flow_dag": "Flow Graph (DAG)",
+        "git_changes": "Changes & Branches",
+        "commit_log": "Commit Log",
         "blame_console": "Blame & Console",
         "work_time": "Work Time",
         "start_work": "Start Work Time",
@@ -103,13 +121,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "project_work_time": "Project Work Time",
         "local_work_hours": "Local Work Hours",
         "commit_heatmap": "Commit Calendar Heatmap (52 Weeks)",
-        "work_heatmap": "User Local Work Hours Heatmap",
+        "work_heatmap": "Local Work Hours Heatmap",
         "all_projects": "All Projects",
         "this_project": "This Project",
         "heatmap_color": "Heatmap Color",
-        "calendar_view": "Activity Calendar",
+        "calendar_view": "Activity & Heatmaps",
         "month_schedule": "Month Schedule",
-        "compact_calendar": "Compact Calendar",
+        "compact_calendar": "Heatmaps & Calendar",
         "selected_day": "Selected Date",
         "log_hours": "Log Work Hours",
         "performance_analysis": "Performance Analysis",
@@ -165,9 +183,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "میزکار گیت",
         "nav_notes": "استودیو یادداشت",
         "nav_settings": "تنظیمات",
-        "lazygit": "میزکار LazyGit",
-        "commit_graph": "گراف کامیت‌ها",
-        "flow_dag": "نمودار جریان (DAG)",
+        "git_changes": "تغییرات و شاخه‌ها",
+        "commit_log": "لاگ کامیت‌ها",
         "blame_console": "Blame و کنسول",
         "work_time": "زمان کار",
         "start_work": "شروع زمان کار",
@@ -191,13 +208,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "project_work_time": "زمان کار پروژه",
         "local_work_hours": "ساعات کاری محلی",
         "commit_heatmap": "نقشه حرارتی تقویم کامیت‌ها (۵۲ هفته)",
-        "work_heatmap": "نقشه حرارتی ساعات کاری محلی کاربر",
+        "work_heatmap": "نقشه حرارتی ساعات کاری محلی",
         "all_projects": "همه پروژه‌ها",
         "this_project": "همین پروژه",
         "heatmap_color": "رنگ دلخواه نقشه",
-        "calendar_view": "تقویم فعالیت",
+        "calendar_view": "تقویم و نقشه‌های فعالیت",
         "month_schedule": "تقویم ماهانه",
-        "compact_calendar": "تقویم فشرده",
+        "compact_calendar": "نقشه‌ها و تقویم",
         "selected_day": "تاریخ انتخاب‌شده",
         "log_hours": "ثبت ساعت کاری",
         "performance_analysis": "تحلیل عملکرد",
@@ -224,7 +241,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "connected_progress": "پیشرفت متصل نقطه عطف",
         "synced_from_md": "متصل به چک‌لیست مارک‌داون",
         "manual_progress": "درصد پیشرفت نقطه عطف",
-        "notes_title": "استودیو حرفه‌ای مارک‌داون",
+        "notes_title": "استودیو یادداشت مارک‌داون",
         "notes_subtitle": "پوشه‌بندی منظم، برچسب‌های چندانتخابی، نوار ابزار قالب‌بندی، پیش‌نمایش زنده و ذخیره فایل.",
         "new_note": "یادداشت جدید",
         "save_note": "ذخیره",
@@ -257,9 +274,6 @@ def tr(lang_or_state: Any, key: str, default: str = "") -> str:
     return STRINGS["en"].get(key, default or key)
 
 
-import weakref
-
-
 class LocaleFontManager:
     """Initializes RTL fallback fonts once per UI instance and caches font/shaping discovery once per process."""
 
@@ -272,7 +286,7 @@ class LocaleFontManager:
     def _ensure_font_info(self) -> None:
         if not self._rtl_font_checked:
             self._rtl_font_checked = True
-            self._rtl_font_path = fonts.find_rtl_font()
+            self._rtl_font_path = fonts.find_rtl_font(*PREFERRED_RTL_FAMILIES) or fonts.find_rtl_font()
             self._shaping_supported = bool(fonts.supports_text_shaping())
 
     @property
@@ -293,8 +307,8 @@ class LocaleFontManager:
             if self._rtl_font_path is not None:
                 try:
                     fid = ctx.font_load_file(self._rtl_font_path)
-                    # Attach RTL glyph shaping fallback to default BODY (0), MEDIUM (1), DISPLAY (2) fonts
-                    for base_fid in (0, 1, 2):
+                    # Attach RTL glyph shaping fallback to BODY (0), MEDIUM (1), DISPLAY (2), and MONO (3)
+                    for base_fid in (0, 1, 2, 3):
                         ctx.font_add_fallback(base_fid, fid)
                 except Exception:
                     pass
@@ -323,3 +337,214 @@ class LocaleFontManager:
 
 
 locale_manager = LocaleFontManager()
+
+
+# ---------------------------------------------------------------------------
+# Connected Persian / Arabic Shaping Wrappers for Text Inputs & Textareas
+# ---------------------------------------------------------------------------
+# Nexa's native C text-field painter sets `ui->text_unshaped = true` during
+# editing, which draws isolated Persian glyphs (`س ل ا م`). When the buffer
+# contains RTL characters, these wrappers keep 100% of Nexa's native editing,
+# keyboard/IME, undo/redo, and focus behavior while rendering fully connected
+# OpenType-shaped Persian/Arabic text (`سلام`) over the field's inner area.
+
+
+def _read_edit_state(ctx: ui.UI, cid: int) -> tuple[int, int, float, float, float]:
+    """Return ``(cursor, anchor, scroll_x, scroll_y, focus)`` from CUI's ``cui_edit_state``."""
+    try:
+        sb = ctx.state_buffer(cid, 32)
+        cursor, anchor, sx, sy, _pref_x, _sel, _hover, focus = struct.unpack_from(
+            "<iifffBxxxff", bytes(sb[:32])
+        )
+        return int(cursor), int(anchor), float(sx), float(sy), float(focus)
+    except Exception:
+        return 0, 0, 0.0, 0.0, 0.0
+
+
+def _byte_prefix_str(text: str, byte_offset: int) -> str:
+    raw = text.encode("utf-8")
+    clamped = max(0, min(len(raw), byte_offset))
+    return raw[:clamped].decode("utf-8", errors="ignore")
+
+
+def _wrap_shaped_lines(
+    ctx: ui.UI,
+    text: str,
+    max_w: float,
+    font_size: float,
+) -> list[tuple[str, int, int]]:
+    """Wrap ``text`` into ``(line_str, byte_start, byte_end)`` tuples using shaped widths."""
+    out: list[tuple[str, int, int]] = []
+    byte_pos = 0
+    paragraphs = text.split("\n")
+    for p_idx, para in enumerate(paragraphs):
+        p_bytes = len(para.encode("utf-8"))
+        if not para or max_w <= 24.0:
+            out.append((para, byte_pos, byte_pos + p_bytes))
+        else:
+            words = para.split(" ")
+            cur = words[0]
+            cur_start = byte_pos
+            for w in words[1:]:
+                cand = f"{cur} {w}"
+                if ctx.measure_text(cand, size=font_size, font=ui.FontRole.BODY).width <= max_w:
+                    cur = cand
+                else:
+                    cur_b = len(cur.encode("utf-8"))
+                    out.append((cur, cur_start, cur_start + cur_b))
+                    cur_start += cur_b + 1  # +1 for the space
+                    cur = w
+            cur_b = len(cur.encode("utf-8"))
+            out.append((cur, cur_start, cur_start + cur_b))
+        byte_pos += p_bytes + (1 if p_idx < len(paragraphs) - 1 else 0)
+    return out
+
+
+def _paint_single_line_rtl(ctx: ui.UI, canvas_rect: ui.Rect, cid: int, area_id: int, shown: str, fsize: float) -> None:
+    ar = ctx.get_rect(area_id)
+    if ar.w <= 1.0 or ar.h <= 1.0:
+        ctx.request_wakeup(0.01)
+        return
+
+    cursor, anchor, _sx, _sy, focus = _read_edit_state(ctx, cid)
+    m = ctx.measure_text(shown, size=fsize, font=ui.FontRole.BODY)
+    fh = (m.ascent - m.descent) if (m.ascent - m.descent) > 0 else fsize * 1.25
+    ty = ar.y + (ar.h - fh) * 0.5
+    # Right-align inside the input field; if text overflows width, keep the active left end in view
+    tx = (ar.x + ar.w - m.width - 2.0) if m.width <= (ar.w - 4.0) else (ar.x + 2.0)
+
+    ctx.pop_clip()
+    with ctx.clip_scope(ar):
+        # Cover CUI's unshaped caret/selection background cleanly
+        ctx.draw_rect(ar, ui.Color.SURFACE)
+
+        if focus > 0.5 and cursor != anchor:
+            s0, s1 = min(cursor, anchor), max(cursor, anchor)
+            w0 = ctx.measure_text(_byte_prefix_str(shown, s0), size=fsize, font=ui.FontRole.BODY).width
+            w1 = ctx.measure_text(_byte_prefix_str(shown, s1), size=fsize, font=ui.FontRole.BODY).width
+            sel_x0 = tx + max(0.0, m.width - w1)
+            sel_x1 = tx + max(0.0, m.width - w0)
+            if sel_x1 > sel_x0:
+                ctx.draw_rect((sel_x0, ty - 1.0, sel_x1 - sel_x0, fh + 2.0), ui.Color(59, 130, 246, 68), radius=3.0)
+
+        ctx.draw_text(shown, (tx, ty), ui.Color.FOREGROUND, size=fsize, font=ui.FontRole.BODY)
+
+        if focus > 0.5 and cursor == anchor:
+            pw = ctx.measure_text(_byte_prefix_str(shown, cursor), size=fsize, font=ui.FontRole.BODY).width
+            cx = max(ar.x + 1.0, min(ar.x + ar.w - 2.0, tx + m.width - pw))
+            ctx.draw_rect((cx, ty, 1.5, fh), ui.Color.ACCENT, radius=0.75)
+    ctx.push_clip(canvas_rect)
+
+
+def rtl_input(id: str, value: str, **kwargs: Any) -> str:
+    """Drop-in replacement for ``ui.input`` that joins Persian/Arabic letters while typing."""
+    if not has_rtl_chars(value):
+        return ui.input(id, value, **kwargs)
+
+    ctx = get_current_ui()
+    width = kwargs.pop("width", ui.FILL)
+    size_ctrl = kwargs.get("size", ui.ControlSize.MD)
+    fsize = 12.0 if size_ctrl == ui.ControlSize.SM else 13.0
+    cid = ctx.make_id(id)
+    area_id = cid ^ 0xED17
+
+    with ui.column(width=width, gap=0):
+        res = ui.input(id, value, width=ui.FILL, text_color=ui.Color(0, 0, 0, 1), **kwargs)
+        shown = res
+        ui.canvas(
+            f"{id}__rtlov",
+            0,
+            0,
+            paint=lambda c, r: _paint_single_line_rtl(c, r, cid, area_id, shown, fsize),
+        )
+    return res
+
+
+def rtl_search(id: str, value: str, **kwargs: Any) -> str:
+    """Drop-in replacement for ``ui.search`` that joins Persian/Arabic letters while typing."""
+    if not has_rtl_chars(value):
+        return ui.search(id, value, **kwargs)
+
+    ctx = get_current_ui()
+    width = kwargs.pop("width", ui.FILL)
+    size_ctrl = kwargs.get("size", ui.ControlSize.MD)
+    fsize = 12.0 if size_ctrl == ui.ControlSize.SM else 13.0
+    cid = ctx.make_id(id)
+    area_id = cid ^ 0xED17
+
+    with ui.column(width=width, gap=0):
+        res = ui.search(id, value, width=ui.FILL, text_color=ui.Color(0, 0, 0, 1), **kwargs)
+        shown = res
+        ui.canvas(
+            f"{id}__rtlov",
+            0,
+            0,
+            paint=lambda c, r: _paint_single_line_rtl(c, r, cid, area_id, shown, fsize),
+        )
+    return res
+
+
+def rtl_textarea(id: str, value: str, **kwargs: Any) -> str:
+    """Drop-in replacement for ``ui.textarea`` that joins Persian/Arabic letters across wrapped lines."""
+    if not has_rtl_chars(value):
+        return ui.textarea(id, value, **kwargs)
+
+    ctx = get_current_ui()
+    width = kwargs.pop("width", ui.FILL)
+    height = kwargs.get("height", 120.0)
+    col_h = height if isinstance(height, ui.Size) else None
+    cid = ctx.make_id(id)
+    area_id = cid ^ 0xED17
+
+    with ui.column(width=width, height=col_h, gap=0):
+        res = ui.textarea(id, value, width=ui.FILL, text_color=ui.Color(0, 0, 0, 1), **kwargs)
+        shown = res
+
+        def _paint(c: ui.UI, r: ui.Rect) -> None:
+            ar = c.get_rect(area_id)
+            if ar.w <= 1.0 or ar.h <= 1.0:
+                c.request_wakeup(0.01)
+                return
+
+            cursor, anchor, _sx, scroll_y, focus = _read_edit_state(c, cid)
+            fsize = 13.0
+            line_h = fsize * 1.5
+            m0 = c.measure_text("آ", size=fsize, font=ui.FontRole.BODY)
+            fh = (m0.ascent - m0.descent) if (m0.ascent - m0.descent) > 0 else fsize * 1.25
+            wrapped = _wrap_shaped_lines(c, shown, ar.w - 6.0, fsize)
+
+            c.pop_clip()
+            with c.clip_scope(ar):
+                c.draw_rect(ar, ui.Color.SURFACE)
+                for idx, (ln, b_start, b_end) in enumerate(wrapped):
+                    ly = ar.y - scroll_y + idx * line_h
+                    if ly > ar.y + ar.h or ly + line_h < ar.y:
+                        continue
+                    ty = ly + (line_h - fh) * 0.5
+                    line_rtl = has_rtl_chars(ln) or not ln.strip()
+                    lm = c.measure_text(ln, size=fsize, font=ui.FontRole.BODY) if ln else m0
+                    lw = lm.width if ln else 0.0
+                    lx = (ar.x + max(2.0, ar.w - lw - 2.0)) if line_rtl else (ar.x + 2.0)
+
+                    if ln:
+                        c.draw_text(ln, (lx, ty), ui.Color.FOREGROUND, size=fsize, font=ui.FontRole.BODY)
+
+                    if focus > 0.5 and cursor == anchor:
+                        is_last = idx == len(wrapped) - 1
+                        on_line = (b_start <= cursor < b_end) or (
+                            cursor == b_end and (is_last or wrapped[idx + 1][1] > b_end)
+                        )
+                        if on_line:
+                            sub_bytes = max(0, cursor - b_start)
+                            pw = c.measure_text(
+                                _byte_prefix_str(ln, sub_bytes),
+                                size=fsize,
+                                font=ui.FontRole.BODY,
+                            ).width
+                            cx = (lx + lw - pw) if line_rtl else (lx + pw)
+                            cx = max(ar.x + 1.0, min(ar.x + ar.w - 2.0, cx))
+                            c.draw_rect((cx, ty, 1.5, fh), ui.Color.ACCENT, radius=0.75)
+            c.push_clip(r)
+
+        ui.canvas(f"{id}__rtlov", 0, 0, paint=_paint)
+    return res

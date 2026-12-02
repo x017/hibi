@@ -4,7 +4,7 @@ from pathlib import Path
 import nexa as ui
 
 from ..git_info import inspect_repo
-from ..i18n import GIT_LINK_PREFIXES, join_git_url, split_git_url, tr
+from ..i18n import GIT_LINK_PREFIXES, join_git_url, rtl_input, split_git_url, tr
 from ..state import HibiState, format_duration
 
 
@@ -71,19 +71,19 @@ def draw_startup(state: HibiState) -> None:
                     ui.heading(tr(state, "add_project"), level=3)
 
                 with ui.row(width=ui.FILL, gap=12, align=ui.Align.END):
-                    with ui.column(gap=4, width=230):
+                    with ui.column(gap=6, width=230):
                         ui.label("Project Name" if not state.is_rtl else "نام پروژه")
-                        _new_name = ui.input(
+                        _new_name = rtl_input(
                             "proj_name_in",
                             _new_name,
                             placeholder="e.g. hibi",
                             clearable=True,
                             width=ui.FILL,
                         )
-                    with ui.column(gap=4, width=ui.GROW()):
+                    with ui.column(gap=6, width=ui.GROW()):
                         ui.label("Local Git Repository Folder" if not state.is_rtl else "مسیر پوشه مخزن گیت محلی")
                         with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
-                            _new_path = ui.input(
+                            _new_path = rtl_input(
                                 "proj_path_in",
                                 _new_path,
                                 placeholder="/path/to/git-repo",
@@ -121,7 +121,7 @@ def draw_startup(state: HibiState) -> None:
                         host_labels = ["GitHub", "GitLab", "Codeberg", "Bitbucket"]
                         _git_prefix_idx = ui.select("proj_git_host", host_labels, _git_prefix_idx, width=125)
                         active_prefix = GIT_LINK_PREFIXES[_git_prefix_idx]
-                        _git_slug = ui.input(
+                        _git_slug = rtl_input(
                             "proj_gh_in",
                             _git_slug,
                             prefix=active_prefix,

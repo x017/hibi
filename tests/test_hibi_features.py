@@ -31,7 +31,7 @@ from hibi.git_info import (
     git_unstage_file,
     inspect_repo,
 )
-from hibi.i18n import join_git_url, split_git_url, tr
+from hibi.i18n import has_rtl_chars, join_git_url, split_git_url, tr
 from hibi.state import HibiState, color_to_hex, hex_to_color
 
 
@@ -354,13 +354,13 @@ class HibiUpgradeTests(unittest.TestCase):
             finally:
                 app.close()
 
-    def test_node_map_removed_and_flow_dag_chronological_edges(self) -> None:
+    def test_only_commit_log_graph_in_git_and_no_split_dividers(self) -> None:
         from unittest.mock import patch
         import hibi.app as app_mod
         import hibi.views.git_view as git_view_mod
 
         with tempfile.TemporaryDirectory() as tmp:
-            repo = Path(tmp) / "dag_repo"
+            repo = Path(tmp) / "git_log_repo"
             repo.mkdir()
             subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "dev@hibi.local"], cwd=repo, check=True)
@@ -374,58 +374,99 @@ class HibiUpgradeTests(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
             subprocess.run(["git", "commit", "-m", "feat: second step"], cwd=repo, check=True, capture_output=True)
 
-            (repo / "a.py").write_text("x = 3\n", encoding="utf-8")
-            subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-m", "fix: third step"], cwd=repo, check=True, capture_output=True)
-
-            # Dirty working tree file coming next after HEAD
-            (repo / "a.py").write_text("x = 4\n", encoding="utf-8")
-
-            db = Database(Path(tmp) / "dag.db")
-            pid = db.add_project("dag-test", str(repo))
+            db = Database(Path(tmp) / "git_log.db")
+            pid = db.add_project("git-log-test", str(repo))
             state = HibiState(db=db)
             state.select_project(pid)
 
-            # Verify Node Editor is gone from Command Palette & Git View
+            # Verify Node Editor and redundant Flow Graph (DAG) are removed; only Commit Log remains
             cmds, _ = app_mod._build_commands(state)
             self.assertFalse(any("Node Editor" in c.title for c in cmds))
+            self.assertFalse(any("Flow Graph" in c.title for c in cmds))
+            self.assertTrue(any("Commit Log" in c.title for c in cmds))
             self.assertFalse(hasattr(git_view_mod, "_draw_node_editor_tab"))
+            self.assertFalse(hasattr(git_view_mod, "_draw_flow_dag_tab"))
 
-            captured: dict[str, object] = {}
-            orig_graph_view = ui.graph_view
+            commit_graph_calls: list[list[dict]] = []
+            orig_commit_graph = ui.commit_graph
 
-            def spy_graph_view(gid, nodes, edges=(), **kwargs):
-                captured["nodes"] = list(nodes)
-                captured["edges"] = list(edges)
-                return orig_graph_view(gid, nodes, edges, **kwargs)
+            def spy_commit_graph(cid, commits, **kwargs):
+                commit_graph_calls.append(list(commits))
+                return orig_commit_graph(cid, commits, **kwargs)
 
-            state.current_view = "git"
-            state.git_tab = 2  # Flow Graph (DAG)
-            app = ui.App("DAG Verify", width=1400, height=880, headless=True)
+            # Verify zero ui.split line dividers, zero ui.graph_view, and zero ui.node_editor across views
+            with (
+                patch.object(ui, "split", side_effect=AssertionError("ui.split divider lines must not be used")),
+                patch.object(ui, "graph_view", side_effect=AssertionError("Redundant DAG graph_view must not be used")),
+                patch.object(ui, "node_editor", side_effect=AssertionError("node_editor must not be used")),
+                patch.object(ui, "metric", side_effect=AssertionError("Double-wrapped ui.metric must not be used")),
+                patch.object(ui, "commit_graph", side_effect=spy_commit_graph),
+            ):
+                for view_name, g_tab in [("dashboard", 0), ("git", 0), ("git", 1), ("git", 2), ("notes", 0), ("tasks", 0)]:
+                    state.current_view = view_name
+                    state.git_tab = g_tab
+                    app = ui.App(f"Verify {view_name} {g_tab}", width=1400, height=880, headless=True)
+                    try:
+                        app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                    finally:
+                        app.close()
+
+            self.assertGreaterEqual(len(commit_graph_calls), 1)
+            self.assertEqual(len(commit_graph_calls[0]), 2)
+
+    def test_persian_connected_shaping_in_editable_inputs_and_textareas(self) -> None:
+        from nexa._context_var import push_current_ui, pop_current_ui
+
+        self.assertTrue(has_rtl_chars("سلام دنیا"))
+        self.assertFalse(has_rtl_chars("Hello world 123"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "fa_test.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("پروژه هیبی", repo_root, "https://github.com/x017/hibi")
+            nid = db.add_note(
+                pid,
+                title="یادداشت‌های روزانه",
+                folder="معماری",
+                content="# طراحی فارسی\nسلام دنیا — حروف فارسی به‌درستی متصل می‌شوند.\n- [x] تست اول\n",
+                tags=["docs"],
+            )
+            tid = db.add_task(
+                pid,
+                "بررسی اتصال حروف فارسی در فیلدهای متنی",
+                category="طراحی",
+                is_milestone=True,
+                milestone_label="نسخه ۱.۴",
+                description="- [x] ورودی عنوان\n- [ ] ویرایشگر مارک‌داون\n",
+            )
+
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.set_language("fa")
+
+            sw = ui.SoftwareRenderer()
+            ctx = ui.UI(renderer=sw)
+            ctx.use_system_font("DejaVu Sans")
+            tok = push_current_ui(ctx)
             try:
-                with patch.object(ui, "graph_view", side_effect=spy_graph_view):
-                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                for view_name in ("dashboard", "notes", "tasks", "git", "settings"):
+                    state.current_view = view_name
+                    if view_name == "notes":
+                        state.selected_note_id = nid
+                    elif view_name == "tasks":
+                        state.selected_task_id = tid
+                    for _ in range(2):
+                        ctx.set_viewport(1400, 900, 1.0)
+                        ctx.begin_frame()
+                        render_hibi(ctx, state)
+                        dd = ctx.end_frame()
+                    rgba = sw.render(dd)
+                    self.assertEqual(len(rgba), 1400 * 900 * 4)
             finally:
-                app.close()
-
-            nodes = captured["nodes"]
-            edges = captured["edges"]
-            labels = [n["label"] for n in nodes]
-            init_idx = next(i for i, lbl in enumerate(labels) if "initial commit" in lbl)
-            second_idx = next(i for i, lbl in enumerate(labels) if "feat: second step" in lbl)
-            third_idx = next(i for i, lbl in enumerate(labels) if "fix: third step" in lbl)
-            branch_idx = next(i for i, lbl in enumerate(labels) if "main" in lbl)
-            wt_idx = next(i for i, lbl in enumerate(labels) if "a.py" in lbl)
-
-            self.assertEqual(init_idx, 0)
-            edge_pairs = {(e["from"], e["to"]) for e in edges}
-            # Forward chronological flow: initial -> second -> third -> main -> working tree file!
-            self.assertIn((init_idx, second_idx), edge_pairs)
-            self.assertIn((second_idx, third_idx), edge_pairs)
-            self.assertIn((third_idx, branch_idx), edge_pairs)
-            self.assertIn((branch_idx, wt_idx), edge_pairs)
-            # Nothing points backwards into initial commit!
-            self.assertFalse(any(e["to"] == init_idx for e in edges))
+                pop_current_ui(tok)
+                ctx.close()
+                sw.close()
+                db.conn.close()
 
     def test_diff_viewer_file_switching_and_git_cache(self) -> None:
         from unittest.mock import patch

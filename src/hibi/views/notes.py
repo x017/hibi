@@ -7,7 +7,7 @@ import nexa as ui
 from nexa._context_var import get_current_ui
 
 from ..db import compute_markdown_checklist
-from ..i18n import tr
+from ..i18n import has_rtl_chars, rtl_input, rtl_search, rtl_textarea, tr
 from ..state import HibiState
 
 
@@ -54,16 +54,13 @@ _note_search: str = ""
 _filter_tag_flags: list[bool] = []
 _folder_open_state: dict[str, bool] = {}
 _template_idx: int = 0
-_use_code_editor: bool = True
+_use_code_editor: bool = False
 _new_custom_tag: str = ""
 _show_outline: bool = True
 _show_note_props: bool = False
 
 _import_picker_open: bool = False
 _export_picker_open: bool = False
-
-_explorer_split: float = 0.27
-_editor_preview_split: float = 0.50
 
 
 def _sync_flags(flags: list[bool], n: int) -> list[bool]:
@@ -145,7 +142,6 @@ def draw_notes(state: HibiState) -> None:
     global _buf_title, _buf_folder, _buf_content, _dirty, _auto_save
     global _note_search, _filter_tag_flags, _template_idx, _use_code_editor, _new_custom_tag, _show_outline, _show_note_props
     global _import_picker_open, _export_picker_open
-    global _explorer_split, _editor_preview_split
 
     proj = state.active_project
     if not proj:
@@ -179,10 +175,10 @@ def draw_notes(state: HibiState) -> None:
             _flush_save(state)
             state.notify("Note saved", ui.Tone.SUCCESS)
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=24, gap=12, direction=state.direction):
+    with ui.column(width=ui.FILL, height=ui.FILL, pad=28, gap=18, direction=state.direction):
         # --- Studio Header ---
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
-            with ui.column(gap=3, width=ui.GROW()):
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=14):
+            with ui.column(gap=4, width=ui.GROW()):
                 ui.heading(f"{tr(state, 'notes_title')} — {proj['name']}", level=2)
                 ui.muted(tr(state, "notes_subtitle"))
 
@@ -252,11 +248,11 @@ def draw_notes(state: HibiState) -> None:
             elif not exp_res.open:
                 _export_picker_open = False
 
-        # --- Main Resizable Studio Split (Explorer | Editor/Preview) ---
-        with ui.split("notes_studio_split", _explorer_split, width=ui.FILL, height=ui.GROW()) as sp:
+        # --- Spacious Studio Row (No ui.split Divider Line!) ---
+        with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
             # ================= LEFT: Organized Folder & Tag Explorer =================
-            with ui.card(id="notes_explorer_card", width=ui.FILL, height=ui.FILL, pad=12, gap=10):
-                _note_search = ui.search(
+            with ui.card(id="notes_explorer_card", width=300, height=ui.FILL, pad=20, gap=14):
+                _note_search = rtl_search(
                     "notes_search_in",
                     _note_search,
                     placeholder="Search notes, folders, content...",
@@ -272,10 +268,10 @@ def draw_notes(state: HibiState) -> None:
                     width=ui.FILL,
                 )
 
-                with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER):
+                with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
                     tpl_names = [t[0] for t in NOTE_TEMPLATES]
                     _template_idx = ui.select("notes_tpl_sel", tpl_names, _template_idx, width=ui.GROW())
-                    if ui.button("+ Template", variant=ui.ButtonVariant.SECONDARY):
+                    if ui.button("Template", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.SECONDARY):
                         if _dirty and _loaded_note_id:
                             _flush_save(state)
                         t_title, t_folder, t_body, t_tags = NOTE_TEMPLATES[_template_idx]
@@ -303,8 +299,9 @@ def draw_notes(state: HibiState) -> None:
                 for n in filtered_notes:
                     folders_map.setdefault(n["folder"] or "General", []).append(n)
 
+                ui.separator()
                 with ui.scroll("notes_tree_scroll", width=ui.FILL, height=ui.FILL):
-                    with ui.column(width=ui.FILL, gap=6):
+                    with ui.column(width=ui.FILL, gap=8):
                         if not filtered_notes:
                             ui.muted("No matching notes.")
                         else:
@@ -335,26 +332,24 @@ def draw_notes(state: HibiState) -> None:
                                                         _load_note_into_buffer(n)
                                     _folder_open_state[fname] = tr_s.open
 
-            sp.next()
-
-            # ================= RIGHT: Document Tabs, Formatting Toolbar, Editor & Preview =================
+            # ================= RIGHT: Document Tabs, Toolbar, Editor & Live Preview =================
             active_note = notes_by_id.get(_loaded_note_id) if _loaded_note_id else None
             if active_note is None:
-                with ui.card(width=ui.FILL, height=ui.FILL, pad=24, align=ui.Align.CENTER):
+                with ui.card(width=ui.GROW(), height=ui.FILL, pad=28, align=ui.Align.CENTER):
                     ui.empty_state(
                         "No Note Open",
                         description="Create a new Markdown note or choose a template on the left to start writing.",
                         icon=ui.Icon.FILE_TEXT,
                     )
             else:
-                with ui.column(width=ui.FILL, height=ui.FILL, gap=8, pad_left=8):
+                with ui.column(width=ui.GROW(), height=ui.FILL, gap=14):
                     # 1) Open Document Tabs
                     if _loaded_note_id not in _open_tab_ids:
                         _open_tab_ids.append(_loaded_note_id)
                     cur_tab_idx = _open_tab_ids.index(_loaded_note_id)
                     doc_tab_items = [
                         ui.DocTab(
-                            title=(_buf_title if nid == _loaded_note_id else notes_by_id[nid]["title"])[:24],
+                            title=(_buf_title if nid == _loaded_note_id else notes_by_id[nid]["title"])[:26],
                             icon=ui.Icon.FILE_TEXT,
                             dirty=(_dirty if nid == _loaded_note_id else False),
                         )
@@ -423,10 +418,10 @@ def draw_notes(state: HibiState) -> None:
                                 if ui.toolbar_button(label="Table", tooltip="Markdown Table"):
                                     _append_snippet("| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n")
 
-                        # 3) Compact Document Header + Progressive-Disclosure Properties Drawer
+                        # 3) Document Header + Progressive-Disclosure Properties Drawer
                         note_deleted = False
-                        with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
-                            new_t = ui.input("note_meta_title", _buf_title, placeholder="Note title", width=ui.GROW())
+                        with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER):
+                            new_t = rtl_input("note_meta_title", _buf_title, placeholder="Note title", width=ui.GROW())
                             if new_t != _buf_title:
                                 _buf_title = new_t
                                 _dirty = True
@@ -437,7 +432,7 @@ def draw_notes(state: HibiState) -> None:
 
                             is_pinned = bool(active_note["pinned"])
                             with ui.id_scope(f"pin_chip_{_loaded_note_id}"):
-                                if ui.chip("📌 Pin", is_pinned) != is_pinned:
+                                if ui.chip("Pin", is_pinned) != is_pinned:
                                     state.db.update_note(_loaded_note_id, pinned=not is_pinned)
 
                             if ui.button(
@@ -464,16 +459,16 @@ def draw_notes(state: HibiState) -> None:
                                     note_deleted = True
 
                         if not note_deleted and _show_note_props:
-                            with ui.card(id="note_meta_card", width=ui.FILL, pad=14, gap=10):
-                                with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
+                            with ui.card(id="note_meta_card", width=ui.FILL, pad=18, gap=12):
+                                with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER):
                                     ui.muted("Folder:")
-                                    new_f = ui.input("note_meta_folder", _buf_folder, placeholder="Folder", width=160)
+                                    new_f = rtl_input("note_meta_folder", _buf_folder, placeholder="Folder", width=170)
                                     if new_f != _buf_folder:
                                         _buf_folder = new_f
                                         _dirty = True
 
                                     with ui.id_scope("note_ed_engine_chip"):
-                                        _use_code_editor = ui.chip("Syntax Code Editor", _use_code_editor)
+                                        _use_code_editor = ui.chip("Monospace Code", _use_code_editor)
                                     if state.notes_mode == 2:
                                         with ui.id_scope("note_outline_chip"):
                                             _show_outline = ui.chip("Show Outline", _show_outline)
@@ -489,20 +484,20 @@ def draw_notes(state: HibiState) -> None:
                                         n_flags,
                                         placeholder=tr(state, "select_tags"),
                                         max_chips=4,
-                                        width=280,
+                                        width=260,
                                     )
                                     if new_n_flags != n_flags:
                                         chosen_tgs = [tg for tg, flg in zip(all_tags, new_n_flags) if flg]
                                         state.db.update_note(_loaded_note_id, tags=chosen_tgs)
 
-                                    _new_custom_tag = ui.input(
+                                    _new_custom_tag = rtl_input(
                                         "note_new_tag_in",
                                         _new_custom_tag,
-                                        placeholder="Add tag...",
+                                        placeholder="New tag...",
                                         width=125,
                                     )
                                     with ui.id_scope("add_note_tag_btn"):
-                                        if ui.button("+ Tag", variant=ui.ButtonVariant.OUTLINE):
+                                        if ui.button("Add Tag", icon=ui.Icon.PLUS, variant=ui.ButtonVariant.OUTLINE):
                                             clean_tg = _new_custom_tag.strip().lstrip("#")
                                             if clean_tg:
                                                 state.db.add_tag(clean_tg)
@@ -515,7 +510,7 @@ def draw_notes(state: HibiState) -> None:
                         if not note_deleted:
                             note_chk = compute_markdown_checklist(_buf_content)
                             if note_chk is not None:
-                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
                                     ui.muted(f"Checklist ({note_chk[0]}/{note_chk[1]}):")
                                     ui.progress(
                                         note_chk[2] / 100.0,
@@ -524,27 +519,25 @@ def draw_notes(state: HibiState) -> None:
                                         tone=ui.Tone.SUCCESS if note_chk[2] >= 100 else ui.Tone.ACCENT,
                                     )
 
-                            # 4) Editor / Split / Reader Body
-                            ed_h = max(320.0, float(get_current_ui().viewport_size.y) - (405.0 if _show_note_props else 330.0))
+                            # 4) Editor / Split / Reader Body (Clean Open Gap — No ui.split Divider Line!)
+                            vh = float(get_current_ui().viewport_size.y)
+                            ed_h = max(310.0, vh - (455.0 if _show_note_props else 375.0))
                             if state.notes_mode == 0:
-                                _draw_markdown_input(_loaded_note_id, height=ed_h)
+                                _draw_markdown_input(_loaded_note_id, width=ui.FILL, height=ed_h)
                             elif state.notes_mode == 1:
-                                with ui.split("notes_ed_prev_split", _editor_preview_split, width=ui.FILL, height=ui.GROW()) as esp:
-                                    _draw_markdown_input(_loaded_note_id, height=ed_h)
-                                    esp.next()
-                                    _draw_markdown_preview(_loaded_note_id)
-                                _editor_preview_split = esp.ratio
+                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=20, align=ui.Align.STRETCH):
+                                    _draw_markdown_input(_loaded_note_id, width=ui.GROW(), height=ed_h)
+                                    _draw_markdown_preview(_loaded_note_id, width=ui.GROW(), height=ed_h)
                             else:
-                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=14):
-                                    with ui.column(width=ui.GROW(), height=ui.FILL):
-                                        _draw_markdown_preview(_loaded_note_id)
+                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=20, align=ui.Align.STRETCH):
+                                    _draw_markdown_preview(_loaded_note_id, width=ui.GROW(), height=ed_h)
                                     headings = _extract_headings(_buf_content)
                                     if _show_outline and headings:
-                                        with ui.card(width=240, height=ui.FILL, pad=16, gap=8):
+                                        with ui.card(width=245, height=ed_h, pad=18, gap=10):
                                             ui.heading("Outline", level=4)
                                             ui.separator()
                                             with ui.scroll("note_outline_sc", width=ui.FILL, height=ui.FILL):
-                                                with ui.column(width=ui.FILL, gap=6):
+                                                with ui.column(width=ui.FILL, gap=8):
                                                     for lvl, h_txt in headings:
                                                         with ui.row(width=ui.FILL, pad_y=2, pad_left=float((lvl - 1) * 10)):
                                                             ui.muted(f"{'• ' if lvl > 1 else ''}{h_txt}")
@@ -567,29 +560,28 @@ def draw_notes(state: HibiState) -> None:
                                 ui.status_bar_spacer()
                                 ui.status_bar_text(f"{words} words · {lines_cnt} lines · ~{read_mins} min read")
 
-        _explorer_split = sp.ratio
 
-
-def _draw_markdown_input(note_id: str, height: float = 440.0) -> None:
+def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: float = 420.0) -> None:
     global _buf_content, _dirty
-    if _use_code_editor:
+    # Automatically use shaped rtl_textarea whenever Persian/Arabic text is present so letters always join
+    if _use_code_editor and not has_rtl_chars(_buf_content):
         ed_res = ui.code_editor(
             f"note_ce_{note_id}",
             _buf_content,
             lang="markdown",
-            width=ui.FILL,
+            width=width,
             height=height,
         )
         if ed_res.changed and ed_res.text != _buf_content:
             _buf_content = ed_res.text
             _dirty = True
     else:
-        new_txt = ui.textarea(
+        new_txt = rtl_textarea(
             f"note_ta_{note_id}",
             _buf_content,
             max_bytes=max(16384, len(_buf_content.encode("utf-8")) * 2 + 2048),
             placeholder="# Start writing in Markdown...",
-            width=ui.FILL,
+            width=width,
             height=height,
         )
         if new_txt != _buf_content:
@@ -597,9 +589,9 @@ def _draw_markdown_input(note_id: str, height: float = 440.0) -> None:
             _dirty = True
 
 
-def _draw_markdown_preview(note_id: str) -> None:
+def _draw_markdown_preview(note_id: str, width: ui.SizeLike = ui.FILL, height: float = 420.0) -> None:
     global _buf_content, _dirty
-    with ui.card(width=ui.FILL, height=ui.FILL, pad=22):
+    with ui.card(width=width, height=height, pad=22):
         with ui.scroll(f"note_md_prev_sc_{note_id}", width=ui.FILL, height=ui.FILL):
             if not _buf_content.strip():
                 ui.muted("Empty note — type Markdown on the left to see live rendered formatting.")

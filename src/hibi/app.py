@@ -59,29 +59,23 @@ def _build_commands(state: HibiState) -> tuple[list[ui.Command], list[Callable[[
             lambda: (setattr(state, "current_view", "tasks"), setattr(state, "tasks_tab", 3)),
         )
         add(
-            "Go to Git: LazyGit Workbench",
+            "Go to Git: Changes & Branches",
             "Navigation",
             ui.Icon.GIT_BRANCH,
             lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 0)),
             "Ctrl+3",
         )
         add(
-            "Go to Git: Commit Lane Graph",
+            "Go to Git: Commit Log",
             "Navigation",
             ui.Icon.GIT_BRANCH,
             lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 1)),
         )
         add(
-            "Go to Git: Chronological Flow Graph (DAG)",
-            "Navigation",
-            ui.Icon.GIT_BRANCH,
-            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 2)),
-        )
-        add(
             "Go to Git: Blame & Console",
             "Navigation",
             ui.Icon.TERMINAL,
-            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 3)),
+            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 2)),
         )
         add(
             "Go to Notes Studio (Split View)",
