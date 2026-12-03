@@ -32,6 +32,17 @@ from hibi.git_info import (
     inspect_repo,
 )
 from hibi.i18n import has_rtl_chars, join_git_url, split_git_url, tr
+from hibi.pomodoro import (
+    BLACKHOLE_CAP_SECONDS,
+    FAST_SESSION_SECONDS,
+    PomodoroEngine,
+    fa_digits,
+    format_focus_hm,
+    format_focus_words,
+    format_pomo_clock,
+    format_pomo_elapsed_clock,
+    format_pomo_ring,
+)
 from hibi.state import HibiState, color_to_hex, hex_to_color
 
 
@@ -558,6 +569,367 @@ class HibiUpgradeTests(unittest.TestCase):
                 self.assertIn("114", seen_new_texts[-1])
             finally:
                 app.close()
+
+
+class PomodoroEngineTests(unittest.TestCase):
+    """PomodoroEngine: credit timing, break math, Blackhole, fast mode, steppers, formatters."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db = Database(Path(self._tmp.name) / "pomo_engine.db")
+        self.pid = self.db.add_project("hibi", "/home/user/hibi", "https://github.com/x017/hibi")
+        self.tid = self.db.add_task(self.pid, "Ship Pomodoro Studio")
+        self.eng = PomodoroEngine(self.db)
+        # Headless-safe: never spawn the chime player from tick()/confirm_ring()
+        self.eng.set_sound_enabled(False)
+
+    def tearDown(self) -> None:
+        self.db.conn.close()
+        self._tmp.cleanup()
+
+    def test_nominal_credit_and_cycle_increment(self) -> None:
+        t0 = 1000.0
+        s = self.eng.start_work(self.pid, task_id=self.tid, task_title="Focus", minutes=25, now=t0)
+        self.assertEqual(s.ends_at, t0 + 1500.0)
+        self.eng.tick(now=t0 + 1499.0, play_audio=False)
+        self.assertFalse(s.credited)
+        self.assertEqual(self.eng.cycle_count, 0)
+        # Credit lands exactly at ends_at
+        self.eng.tick(now=t0 + 1500.0, play_audio=False)
+        self.assertTrue(s.credited)
+        self.assertEqual(self.eng.cycle_count, 1)
+        # Idempotent second tick: no double credit, exactly one session row
+        self.eng.tick(now=t0 + 1501.0, play_audio=False)
+        self.assertEqual(self.eng.cycle_count, 1)
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "work")
+        self.assertEqual(rows[0]["seconds"], 1500)
+
+    def test_confirm_ring_break_anchored_at_work_end(self) -> None:
+        t0 = 1000.0
+        s = self.eng.start_work(self.pid, task_id=self.tid, task_title="Focus", minutes=25, now=t0)
+        # Ring for 60s past ends_at, then confirm
+        ns = self.eng.confirm_ring(now=t0 + 1560.0)
+        self.assertIsNotNone(ns)
+        self.assertTrue(ns.is_break)
+        self.assertEqual(ns.kind, "short_break")
+        # Break anchored at nominal work end, not at confirm time
+        self.assertEqual(ns.started_at, t0 + 1500.0)
+        self.assertEqual(ns.ends_at, t0 + 1800.0)
+        # Surviving break = (ends_at + break) - t
+        self.assertAlmostEqual(ns.remaining_seconds(t0 + 1560.0), 240.0)
+        # Credit applied by confirm_ring's internal tick
+        self.assertTrue(s.credited)
+        self.assertTrue(ns.credited)
+        self.assertEqual(self.eng.cycle_count, 1)
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["seconds"], 1500)
+
+    def test_exhausted_break_drops_idle_and_resets_long_cycle(self) -> None:
+        # (a) Short break fully eaten by ringing -> idle, credit kept, cycle NOT reset
+        t0 = 1000.0
+        s = self.eng.start_work(self.pid, task_id=self.tid, task_title="Focus", minutes=25, now=t0)
+        # Short break would end at t0+1800; confirm 1s late
+        ns = self.eng.confirm_ring(now=t0 + 1801.0)
+        self.assertIsNone(ns)
+        self.assertIsNone(self.eng.session)
+        self.assertTrue(s.credited)
+        self.assertEqual(self.eng.cycle_count, 1)
+
+        # (b) 4th credit triggers the long break; exhausted long break resets the cycle
+        self.eng.cycle_count = 3
+        s2 = self.eng.start_work(self.pid, task_id=self.tid, task_title="Focus", minutes=25, now=t0)
+        # Long break (20min) would end at t0+2700; confirm 1s late
+        ns2 = self.eng.confirm_ring(now=t0 + 2701.0)
+        self.assertIsNone(ns2)
+        self.assertIsNone(self.eng.session)
+        self.assertTrue(s2.credited)
+        self.assertEqual(self.eng.cycle_count, 0)
+
+    def test_continue_after_break_resumes_task_and_duration(self) -> None:
+        t0 = 1000.0
+        s = self.eng.start_work(self.pid, task_id=self.tid, task_title="Deep Work", minutes=30, now=t0)
+        # ends_at = t0+1800; confirm 10s into ringing -> short break until t0+2100
+        br = self.eng.confirm_ring(now=t0 + 1810.0)
+        self.assertIsNotNone(br)
+        self.assertEqual(s.resume_task_id, self.tid)
+        self.assertEqual(s.resume_work_minutes, 30)
+        # Break ringing; resume same task + duration
+        ns = self.eng.continue_after_break(now=t0 + 2110.0)
+        self.assertIsNotNone(ns)
+        self.assertEqual(ns.kind, "work")
+        self.assertEqual(ns.task_id, self.tid)
+        self.assertEqual(ns.task_title, "Deep Work")
+        self.assertEqual(ns.resume_task_id, self.tid)
+        self.assertEqual(ns.resume_work_minutes, 30)
+        self.assertEqual(ns.nominal_work_seconds, 1800)
+        self.assertEqual(ns.ends_at - ns.started_at, 1800.0)
+        # Only the first Pomodoro is credited so far
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["seconds"], 1800)
+
+    def test_blackhole_cap_and_cancel_discard(self) -> None:
+        t0 = 1000.0
+        s = self.eng.start_blackhole(self.pid, task_id=self.tid, task_title="Deep", now=t0)
+        self.assertTrue(s.is_blackhole)
+        self.assertEqual(s.ends_at, 0.0)
+        # 20h elapsed -> credit capped at the 16h Blackhole cap
+        credited = self.eng.stop_blackhole(now=t0 + 20 * 3600)
+        self.assertEqual(credited, BLACKHOLE_CAP_SECONDS)
+        self.assertIsNone(self.eng.session)
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["kind"], "blackhole")
+        self.assertEqual(rows[0]["seconds"], BLACKHOLE_CAP_SECONDS)
+        # cancel() discards a Blackhole without recording anything
+        self.eng.start_blackhole(self.pid, task_id=self.tid, task_title="Deep", now=t0)
+        self.eng.cancel(now=t0 + 60.0)
+        self.assertIsNone(self.eng.session)
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+
+    def test_fast_mode_three_second_credit_and_break(self) -> None:
+        self.eng.fast_mode = True
+        t0 = 1000.0
+        s = self.eng.start_work(self.pid, task_id=self.tid, task_title="Quick", now=t0)
+        self.assertTrue(s.fast)
+        self.assertEqual(s.ends_at, t0 + FAST_SESSION_SECONDS)
+        self.eng.tick(now=t0 + FAST_SESSION_SECONDS, play_audio=False)
+        self.assertTrue(s.credited)
+        rows = self.db.conn.execute("SELECT kind, seconds FROM pomodoro_sessions").fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["seconds"], int(FAST_SESSION_SECONDS))
+        # Fast break anchored at confirm time, exactly 3s long
+        ns = self.eng.confirm_ring(now=t0 + FAST_SESSION_SECONDS)
+        self.assertIsNotNone(ns)
+        self.assertTrue(ns.fast)
+        self.assertTrue(ns.is_break)
+        self.assertEqual(ns.started_at, t0 + FAST_SESSION_SECONDS)
+        self.assertEqual(ns.ends_at, t0 + 2 * FAST_SESSION_SECONDS)
+
+    def test_formatter_outputs_english_and_persian(self) -> None:
+        self.assertEqual(fa_digits(123), "۱۲۳")
+        self.assertEqual(format_pomo_clock(1500, fa=False), "25:00")
+        self.assertEqual(format_pomo_clock(1500, fa=True), "۲۵:۰۰")
+        self.assertEqual(format_pomo_clock(3600, fa=False), "60:00")
+        self.assertEqual(format_pomo_ring(4.5, fa=False), "+00:04")
+        self.assertEqual(format_pomo_ring(4.5, fa=True), "+۰۰:۰۴")
+        self.assertEqual(format_pomo_elapsed_clock(3725, fa=False), "1:02:05")
+        self.assertEqual(format_pomo_elapsed_clock(3725, fa=True), "۱:۰۲:۰۵")
+        self.assertEqual(format_focus_hm(9000, fa=False), "2:30")
+        self.assertEqual(format_focus_hm(9000, fa=True), "۲:۳۰")
+        self.assertEqual(format_focus_words(45, fa=False), "45s")
+        self.assertEqual(format_focus_words(45, fa=True), "۴۵ ثانیه")
+        self.assertEqual(format_focus_words(9000, fa=False), "2h 30m")
+        self.assertEqual(format_focus_words(9000, fa=True), "۲ ساعت و ۳۰ دقیقه")
+
+    def test_interval_steppers_clamp_and_persist(self) -> None:
+        # Work: 15..60 step 5
+        for _ in range(20):
+            self.eng.step_work_minutes(-1)
+        self.assertEqual(self.eng.work_minutes, 15)
+        self.assertEqual(self.db.get_setting("pomo_work_minutes"), "15")
+        for _ in range(20):
+            self.eng.step_work_minutes(1)
+        self.assertEqual(self.eng.work_minutes, 60)
+        self.assertEqual(self.db.get_setting("pomo_work_minutes"), "60")
+        # Short break: 1..15 step 1
+        for _ in range(20):
+            self.eng.step_short_break(-1)
+        self.assertEqual(self.eng.short_break_minutes, 1)
+        self.assertEqual(self.db.get_setting("pomo_short_break_minutes"), "1")
+        for _ in range(20):
+            self.eng.step_short_break(1)
+        self.assertEqual(self.eng.short_break_minutes, 15)
+        # Long break: 10..45 step 5
+        for _ in range(20):
+            self.eng.step_long_break(-1)
+        self.assertEqual(self.eng.long_break_minutes, 10)
+        self.assertEqual(self.db.get_setting("pomo_long_break_minutes"), "10")
+        for _ in range(20):
+            self.eng.step_long_break(1)
+        self.assertEqual(self.eng.long_break_minutes, 45)
+        # Pomodoros per cycle: 2..8 step 1
+        for _ in range(20):
+            self.eng.step_per_cycle(-1)
+        self.assertEqual(self.eng.per_cycle, 2)
+        self.assertEqual(self.db.get_setting("pomo_per_cycle"), "2")
+        for _ in range(20):
+            self.eng.step_per_cycle(1)
+        self.assertEqual(self.eng.per_cycle, 8)
+        self.assertEqual(self.db.get_setting("pomo_per_cycle"), "8")
+
+
+class PomodoroHeadlessUITests(unittest.TestCase):
+    """Six Pomodoro screens render headlessly in English and Persian, plus chart click."""
+
+    def test_six_pomodoro_screens_render_english_and_persian(self) -> None:
+        import time
+        from nexa._context_var import push_current_ui, pop_current_ui
+        import hibi.views.pomodoro as pomo_view
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "pomo_ui.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("hibi", repo_root, "https://github.com/x017/hibi")
+            tid = db.add_task(pid, "Ship Pomodoro Studio")
+            # Seed focus history so the Focus Profile chart has non-zero values
+            db.add_task_work_seconds(pid, tid, 5400, work_date=date.today().isoformat())
+            db.add_task_work_seconds(
+                pid, tid, 3600, work_date=(date.today() - timedelta(days=1)).isoformat()
+            )
+
+            state = HibiState(db=db)
+            state.select_project(pid)
+            # draw_pomodoro ticks with play_audio=True -> kill sound BEFORE any render
+            state.pomodoro.set_sound_enabled(False)
+            state.current_view = "pomodoro"
+
+            app = ui.App("Pomodoro UI Test", width=1400, height=880, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1400, 880, 1.0)
+
+                    def render_frame() -> None:
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+
+                    for lang in ("en", "fa"):
+                        state.set_language(lang)
+
+                        # 1) Start screen (no session, no dialogs)
+                        state.pomodoro.session = None
+                        state.pomo_tab = 0
+                        pomo_view._settings_open = False
+                        pomo_view._picker_open = False
+                        render_frame()
+
+                        # 2) Settings dialog
+                        pomo_view._settings_open = True
+                        render_frame()
+                        pomo_view._settings_open = False
+
+                        # 3) Task picker
+                        pomo_view._picker_open = True
+                        render_frame()
+                        pomo_view._picker_open = False
+
+                        # 4) Running — anchor the session to the monotonic clock
+                        state.pomodoro.session = None
+                        state.pomodoro.start_work(
+                            pid, task_id=tid, task_title="Ship Pomodoro Studio",
+                            now=time.monotonic(),
+                        )
+                        render_frame()
+                        self.assertIsNotNone(state.pomodoro.session)
+                        self.assertFalse(state.pomodoro.session.credited)
+
+                        # 5) Ringing — ends_at 4s in the past (render self-credits)
+                        state.pomodoro.session.ends_at = time.monotonic() - 4.0
+                        render_frame()
+                        self.assertTrue(state.pomodoro.session.credited)
+
+                        # 6) Focus Profile tab
+                        state.pomodoro.session = None
+                        state.pomo_tab = 1
+                        pomo_view._profile_range_idx = 0
+                        pomo_view._profile_day_offset = 0
+                        render_frame()
+                        state.pomo_tab = 0
+                finally:
+                    state.pomo_tab = 0
+                    state.pomodoro.session = None
+                    pomo_view._settings_open = False
+                    pomo_view._picker_open = False
+                    pomo_view._profile_range_idx = 0
+                    pomo_view._profile_day_offset = 0
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+                db.conn.close()
+
+    def test_focus_chart_click_updates_day_offset(self) -> None:
+        from unittest.mock import patch
+        from nexa._context_var import push_current_ui, pop_current_ui
+        import hibi.views.pomodoro as pomo_view
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "pomo_chart.db")
+            repo_root = str(Path(__file__).resolve().parents[1])
+            pid = db.add_project("hibi", repo_root, "https://github.com/x017/hibi")
+            tid = db.add_task(pid, "Ship Pomodoro Studio")
+            db.add_task_work_seconds(pid, tid, 5400, work_date=date.today().isoformat())
+
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.pomodoro.set_sound_enabled(False)
+            state.current_view = "pomodoro"
+            state.pomo_tab = 1
+            pomo_view._profile_range_idx = 0
+            pomo_view._profile_day_offset = 0
+            pomo_view._settings_open = False
+            pomo_view._picker_open = False
+
+            captured: dict = {}
+            orig_canvas = ui.canvas
+
+            def spy_canvas(*args, **kwargs):
+                res = orig_canvas(*args, **kwargs)
+                cid = args[0] if args else kwargs.get("id")
+                if isinstance(cid, str) and cid.startswith("pomo_focus_curve"):
+                    captured["res"] = res
+                return res
+
+            app = ui.App("Pomodoro Chart Test", width=1400, height=880, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1400, 880, 1.0)
+
+                    def render_frame() -> None:
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+
+                    # Warmup frame first: widget rects are (0,0,0,0) until layout runs once
+                    render_frame()
+                    # Capture the chart CanvasResult (absolute rect)
+                    with patch.object(ui, "canvas", spy_canvas):
+                        render_frame()
+                    res = captured.get("res")
+                    self.assertIsNotNone(res, "focus curve canvas did not render")
+                    rect = res.rect
+
+                    # Left edge (pad_x=20 + 1) -> oldest day -> offset = -(7-1)
+                    ctx.input_click(rect.x + 21, rect.y + rect.h / 2)
+                    render_frame()  # press frame
+                    ctx.input_mouse_button(ui.MouseButton.LEFT, False)
+                    render_frame()  # release -> clicked
+                    render_frame()  # settle
+                    self.assertEqual(pomo_view._profile_day_offset, -6)
+
+                    # Right edge -> today -> back to 0
+                    ctx.input_click(rect.x + rect.w - 21, rect.y + rect.h / 2)
+                    render_frame()
+                    ctx.input_mouse_button(ui.MouseButton.LEFT, False)
+                    render_frame()
+                    render_frame()
+                    self.assertEqual(pomo_view._profile_day_offset, 0)
+                finally:
+                    pomo_view._profile_range_idx = 0
+                    pomo_view._profile_day_offset = 0
+                    state.pomo_tab = 0
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+                db.conn.close()
 
 
 if __name__ == "__main__":

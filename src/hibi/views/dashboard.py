@@ -127,6 +127,7 @@ def draw_dashboard(state: HibiState) -> None:
     done_milestones = sum(1 for m in milestones if m["completed"])
 
     live_extra = state.timer.elapsed_seconds() if (state.timer.running or state.timer.accumulated > 0) else 0
+    live_extra += state.pomodoro.live_uncredited_focus_seconds(project_id=pid)
     proj_work_secs = state.db.project_total_work_seconds(pid) + live_extra
     all_local_work_secs = state.db.user_total_work_seconds() + live_extra
     today_work_secs = state.db.user_today_work_seconds() + live_extra
@@ -254,7 +255,20 @@ def draw_dashboard(state: HibiState) -> None:
                             if ui.button(tr(state, "stop_and_log"), icon=ui.Icon.CHECK, variant=ui.ButtonVariant.SECONDARY):
                                 state.stop_and_log_work()
                         else:
-                            if ui.button(tr(state, "start_work"), icon=ui.Icon.PLAY, variant=ui.ButtonVariant.PRIMARY):
+                            if ui.button(
+                                tr(state, "nav_pomodoro"),
+                                icon=ui.Icon.CLOCK,
+                                variant=ui.ButtonVariant.PRIMARY,
+                            ):
+                                if _work_target_task_idx > 0 and (_work_target_task_idx - 1) < len(pending_tasks):
+                                    chosen = pending_tasks[_work_target_task_idx - 1]
+                                    state.pomo_task_id = chosen["id"]
+                                else:
+                                    state.pomo_task_id = "__project__"
+                                state.current_view = "pomodoro"
+                                state.pomo_tab = 0
+
+                            if ui.button(tr(state, "start_work"), icon=ui.Icon.PLAY, variant=ui.ButtonVariant.SECONDARY):
                                 if _work_target_task_idx > 0 and (_work_target_task_idx - 1) < len(pending_tasks):
                                     chosen = pending_tasks[_work_target_task_idx - 1]
                                     state.start_work(chosen["id"], chosen["title"])

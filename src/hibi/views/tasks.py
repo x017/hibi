@@ -350,16 +350,18 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                             for tg in t["tags_list"][:3]:
                                                 ui.badge(f"#{tg}", tone=ui.Tone.INFO)
                                             if t["due_date"]:
-                                                ui.muted(f"📅 {t['due_date']}")
+                                                ui.muted(str(t["due_date"]))
                                             if chk is not None:
                                                 ui.muted(f"☑ {chk[0]}/{chk[1]}")
                                             if live_secs > 0:
-                                                ui.badge(f"⏱ {format_duration(live_secs)}", tone=ui.Tone.ACCENT)
+                                                ui.badge(format_duration(live_secs), tone=ui.Tone.ACCENT)
 
                                     if is_running:
                                         if ui.button("Stop", icon=ui.Icon.SQUARE, variant=ui.ButtonVariant.PRIMARY):
                                             state.stop_and_log_work()
                                     elif not done:
+                                        if ui.icon_button(ui.Icon.CLOCK, tooltip=tr(state, "nav_pomodoro")):
+                                            state.start_pomodoro(tid, t["title"], open_view=True)
                                         if ui.icon_button(ui.Icon.PLAY, tooltip=tr(state, "start_work")):
                                             state.start_work(tid, t["title"])
 

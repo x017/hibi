@@ -9,6 +9,7 @@ import nexa as ui
 from .db import Database
 from .git_info import GitStats, inspect_repo
 from .i18n import tr
+from .pomodoro import PomodoroEngine
 
 
 ACCENT_MAP: dict[str, ui.Accent] = {
@@ -71,10 +72,13 @@ class HibiState:
 
     git_stats: GitStats = field(default_factory=GitStats)
     timer: WorkTimer = field(default_factory=WorkTimer)
+    pomodoro: PomodoroEngine = field(init=False)
 
     # Sub-view navigation targets (addressable from Command Palette)
+    pomo_tab: int = 0            # 0=Pomodoro Stage, 1=Focus Profile
+    pomo_task_id: str = ""       # Selected task ID on Pomodoro Start Screen
     tasks_tab: int = 0           # 0=Todo, 1=Kanban, 2=Gantt, 3=Calendar
-    git_tab: int = 0             # 0=LazyGit, 1=Commit Graph, 2=Flow Graph (DAG), 3=Blame & Console
+    git_tab: int = 0             # 0=Changes & Branches, 1=Commit Log, 2=Blame & Console
     notes_mode: int = 1          # 0=Editor, 1=Split, 2=Reader
     selected_note_id: str = ""
     selected_task_id: str = ""
@@ -86,6 +90,7 @@ class HibiState:
     pending_toast: Optional[tuple[str, ui.Tone]] = None
 
     def __post_init__(self) -> None:
+        self.pomodoro = PomodoroEngine(self.db)
         self.theme = self.db.get_setting("theme", "dark")
         self.accent = self.db.get_setting("accent", "blue")
         self.language = self.db.get_setting("language", "en")
@@ -153,7 +158,10 @@ class HibiState:
     def select_project(self, project_id: str) -> None:
         if self.timer.running or self.timer.accumulated > 0:
             self.stop_and_log_work()
+        if self.pomodoro.session is not None and self.pomodoro.session.is_blackhole:
+            self.pomodoro.stop_blackhole()
         self.active_project_id = project_id
+        self.pomo_task_id = ""
         self.selected_note_id = ""
         self.selected_task_id = ""
         self.db.set_setting("active_project_id", project_id)
@@ -203,6 +211,20 @@ class HibiState:
             self.db.add_task_work_seconds(self.active_project_id, self.timer.task_id, secs)
             self.notify(f"{tr(self, 'work_logged')}: {format_duration(secs)}", ui.Tone.SUCCESS)
         self.timer = WorkTimer()
+
+    def start_pomodoro(self, task_id: str = "", task_title: str = "", open_view: bool = True) -> None:
+        if not self.active_project_id:
+            return
+        if self.pomodoro.session is None:
+            label = task_title or tr(self, "project_work")
+            self.pomo_task_id = task_id
+            if self.pomodoro.blackhole_mode:
+                self.pomodoro.start_blackhole(self.active_project_id, task_id=task_id, task_title=label)
+            else:
+                self.pomodoro.start_work(self.active_project_id, task_id=task_id, task_title=label)
+        if open_view:
+            self.pomo_tab = 0
+            self.current_view = "pomodoro"
 
     def notify(self, message: str, tone: ui.Tone = ui.Tone.ACCENT) -> None:
         self.pending_toast = (message, tone)

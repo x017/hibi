@@ -185,6 +185,17 @@ class Database:
                 logged_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS pomodoro_sessions (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                task_id TEXT NOT NULL DEFAULT '',
+                task_title TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT 'work',
+                seconds INTEGER NOT NULL,
+                date TEXT NOT NULL,
+                completed_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -781,6 +792,84 @@ class Database:
         self._cache[ck] = res
         return list(res)
 
+    def record_pomodoro_session(
+        self,
+        project_id: str,
+        task_id: str,
+        task_title: str,
+        seconds: int,
+        kind: str = "work",
+        work_date: Optional[str] = None,
+    ) -> str:
+        """Record a completed Pomodoro or Blackhole focus session and credit work_logs."""
+        sid = new_id()
+        d_iso = work_date or today_iso()
+        secs = max(0, int(seconds))
+        self.conn.execute(
+            """INSERT INTO pomodoro_sessions
+               (id, project_id, task_id, task_title, kind, seconds, date, completed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sid, project_id, task_id or "", task_title or "", kind, secs, d_iso, now_iso()),
+        )
+        if secs > 0 and project_id:
+            self.add_task_work_seconds(project_id, task_id or "", secs, work_date=d_iso)
+        else:
+            self._commit()
+        return sid
+
+    def pomodoro_count_for_date(self, iso_date: str, project_id: Optional[str] = None) -> int:
+        ck = ("pomo_count_date", iso_date, project_id or "")
+        if ck in self._cache:
+            return int(self._cache[ck])
+        if project_id:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM pomodoro_sessions WHERE project_id = ? AND date = ? AND kind = 'work'",
+                (project_id, iso_date),
+            ).fetchone()
+        else:
+            row = self.conn.execute(
+                "SELECT COUNT(*) AS cnt FROM pomodoro_sessions WHERE date = ? AND kind = 'work'",
+                (iso_date,),
+            ).fetchone()
+        cnt = int(row["cnt"]) if row else 0
+        self._cache[ck] = cnt
+        return cnt
+
+    def daily_task_breakdown(self, iso_date: str, project_id: Optional[str] = None) -> list[tuple[str, int]]:
+        """Return ``[(task_title, total_seconds), ...]`` sorted descending for a given date."""
+        ck = ("daily_task_breakdown", iso_date, project_id or "")
+        if ck in self._cache:
+            return list(self._cache[ck])
+        if project_id:
+            rows = self.conn.execute(
+                """SELECT wl.task_id, COALESCE(t.title, '') AS title, COALESCE(SUM(wl.seconds), 0) AS secs
+                   FROM work_logs wl
+                   LEFT JOIN tasks t ON t.id = wl.task_id
+                   WHERE wl.project_id = ? AND wl.date = ?
+                   GROUP BY wl.task_id
+                   ORDER BY secs DESC""",
+                (project_id, iso_date),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """SELECT wl.task_id, COALESCE(t.title, '') AS title, COALESCE(SUM(wl.seconds), 0) AS secs
+                   FROM work_logs wl
+                   LEFT JOIN tasks t ON t.id = wl.task_id
+                   WHERE wl.date = ?
+                   GROUP BY wl.task_id
+                   ORDER BY secs DESC""",
+                (iso_date,),
+            ).fetchall()
+        out: list[tuple[str, int]] = []
+        for r in rows:
+            secs = int(r["secs"])
+            if secs <= 0:
+                continue
+            label = str(r["title"]).strip() or "General Focus"
+            out.append((label, secs))
+        self._cache[ck] = out
+        return list(out)
+
     # --- Per-Project Node Editor Graph Persistence ---
     def get_repo_graph_state(self, project_id: str) -> dict[str, Any]:
         raw = self.get_setting(f"proj:{project_id}:node_graph", "")
@@ -824,6 +913,7 @@ class Database:
             "tasks": [dict(r) for r in self.conn.execute("SELECT * FROM tasks").fetchall()],
             "notes": [dict(r) for r in self.conn.execute("SELECT * FROM notes").fetchall()],
             "work_logs": [dict(r) for r in self.conn.execute("SELECT * FROM work_logs").fetchall()],
+            "pomodoro_sessions": [dict(r) for r in self.conn.execute("SELECT * FROM pomodoro_sessions").fetchall()],
             "settings": {
                 r["key"]: r["value"]
                 for r in self.conn.execute("SELECT key, value FROM settings").fetchall()
