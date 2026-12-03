@@ -67,8 +67,12 @@ class _PomoPalette:
 
 
 def _palette_for(state: HibiState) -> _PomoPalette:
-    """Exact Pomodorus tokens in Dark Mode, with a clean high-contrast paper twin in Light Mode."""
-    if state.theme == "light":
+    """Exact Pomodorus tokens in Dark Mode, with a clean high-contrast paper twin in Light Mode.
+
+    While a session is live the whole app adopts the pitch-black monochrome
+    style regardless of the user theme, so the view stays on the dark stage too.
+    """
+    if state.theme == "light" and not state.pomodoro.is_active:
         return _PomoPalette(
             bg=ui.Color(250, 250, 249, 255),
             surface=ui.Color(255, 255, 255, 255),

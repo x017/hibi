@@ -406,14 +406,58 @@ import weakref
 
 _APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str, bool]]" = weakref.WeakKeyDictionary()
 
+# Full Pomodorus pitch-black monochrome token set, pinned every frame while a
+# Pomodoro session is live. nexa's set_theme/set_accent spring-animate the
+# whole palette (they would otherwise pull these values back), so the writes
+# must happen mid-frame — after begin_frame, before end_frame — where they
+# always win. When the session ends the style block's set_theme/set_accent
+# springs the palette back to the user's chosen theme/accent.
+_POMODORUS_MONO: dict[ui.Token, ui.Color] = {
+    ui.Token.BACKGROUND: ui.Color(0, 0, 0, 255),
+    ui.Token.SURFACE: ui.Color(8, 8, 8, 255),
+    ui.Token.SURFACE_RAISED: ui.Color(17, 17, 17, 255),
+    ui.Token.SURFACE_MUTED: ui.Color(38, 38, 38, 255),
+    ui.Token.FOREGROUND: ui.Color(255, 255, 255, 255),
+    ui.Token.TEXT_SECONDARY: ui.Color(163, 163, 163, 255),
+    ui.Token.TEXT_MUTED: ui.Color(115, 115, 115, 255),
+    ui.Token.BORDER: ui.Color(68, 64, 60, 255),  # warm #44403c
+    ui.Token.BORDER_SUBTLE: ui.Color(45, 42, 40, 255),
+    ui.Token.BORDER_STRONG: ui.Color(102, 96, 88, 255),
+    ui.Token.ACCENT: ui.Color(244, 63, 94, 255),  # rose-500
+    ui.Token.ACCENT_STRONG: ui.Color(251, 113, 133, 255),  # rose-400
+    ui.Token.ACCENT_SUBTLE: ui.Color(244, 63, 94, 56),
+    ui.Token.ACCENT_FOREGROUND: ui.Color(255, 255, 255, 255),
+    ui.Token.SUCCESS: ui.Color(85, 214, 159, 255),
+    ui.Token.WARNING: ui.Color(242, 189, 104, 255),
+    ui.Token.DANGER: ui.Color(244, 63, 94, 255),  # escalation shares the rose
+    ui.Token.INFO: ui.Color(124, 196, 240, 255),
+    ui.Token.CONTROL_ON: ui.Color(244, 63, 94, 255),
+    ui.Token.CONTROL_GLYPH: ui.Color(255, 255, 255, 255),
+    ui.Token.CONTROL_TRACK: ui.Color(53, 53, 53, 255),
+    ui.Token.CONTROL_TRACK_HOVER: ui.Color(64, 64, 64, 255),
+    ui.Token.CONTROL_THUMB: ui.Color(245, 245, 245, 255),
+    ui.Token.CONTROL_THUMB_ON: ui.Color(255, 255, 255, 255),
+    ui.Token.HOVER: ui.Color(242, 242, 242, 13),
+    ui.Token.ACTIVE: ui.Color(242, 242, 242, 19),
+    ui.Token.SCRIM: ui.Color(0, 0, 0, 140),
+    ui.Token.FOCUS_RING: ui.Color(244, 63, 94, 255),
+    ui.Token.SERIES_1: ui.Color(115, 175, 241, 255),
+    ui.Token.SERIES_2: ui.Color(231, 147, 108, 255),
+    ui.Token.SERIES_3: ui.Color(90, 194, 153, 255),
+    ui.Token.SERIES_4: ui.Color(163, 160, 241, 255),
+    ui.Token.SERIES_5: ui.Color(209, 162, 79, 255),
+    ui.Token.SERIES_6: ui.Color(225, 140, 181, 255),
+}
+
 
 def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
     """Render one frame of Hibi into ``ctx``."""
     locale_manager.sync(ctx, state.language)
 
     has_native_app = app is not None and getattr(app, "_app", None) is not None
-    # While a Pomodoro session is live the whole app shifts to one unified rose
-    # accent (spring-animates back to the user's chosen accent when idle).
+    # While a Pomodoro session is live the whole app adopts the Pomodorus
+    # pitch-black monochrome style with a rose accent; when it ends the
+    # palette spring-animates back to the user's chosen theme/accent.
     pomo_live = state.pomodoro.is_active
     style_key = (state.theme, state.accent, pomo_live)
     if _APPLIED_STYLE.get(ctx) != style_key:
@@ -430,6 +474,11 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
             ctx.set_accent(ui.Accent.ROSE)
         else:
             ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
+
+    if pomo_live:
+        theme = ctx.theme
+        for tok, col in _POMODORUS_MONO.items():
+            theme[tok] = col
 
     state.pomodoro.tick(play_audio=has_native_app)
 
