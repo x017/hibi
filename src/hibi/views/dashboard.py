@@ -360,7 +360,7 @@ def draw_dashboard(state: HibiState) -> None:
                     ui.Tone.SUCCESS if work_streak else ui.Tone.NEUTRAL,
                     ui.Icon.ZAP,
                     spark_work,
-                    state.work_heatmap_color,
+                    state.work_heatmap_display_color,
                 )
 
             # --- 4) Activity & Heatmaps Section (Spacious Separate Cards, Zero Nesting Clutter) ---
@@ -409,7 +409,7 @@ def draw_dashboard(state: HibiState) -> None:
                             # Heatmap 2: User Local Work Hours (2-line header so controls never truncate!)
                             with ui.card(id="dash_work_hm_card", width=ui.FILL, pad=22, gap=14):
                                 with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-                                    ui.icon(ui.Icon.CLOCK, size=16, color=state.work_heatmap_color)
+                                    ui.icon(ui.Icon.CLOCK, size=16, color=state.work_heatmap_display_color)
                                     ui.heading(tr(state, "work_heatmap"), level=4)
                                     ui.spacer()
                                     _work_scope_idx = ui.segmented(
@@ -444,7 +444,7 @@ def draw_dashboard(state: HibiState) -> None:
                                     hm_start_ui,
                                     work_vals,
                                     cell=11.0,
-                                    color=state.work_heatmap_color,
+                                    color=state.work_heatmap_display_color,
                                     format="%.1f",
                                     unit="hrs",
                                 )
@@ -606,8 +606,12 @@ def draw_dashboard(state: HibiState) -> None:
                     ui.radar_chart(
                         "perf_polygon_star",
                         [
-                            ui.Series("Current", radar_scores, color=state.work_heatmap_color),
-                            ui.Series("Benchmark", [75.0] * 6, color=ui.Color(148, 163, 184, 150)),
+                            ui.Series("Current", radar_scores, color=state.work_heatmap_display_color),
+                            ui.Series(
+                                "Benchmark",
+                                [75.0] * 6,
+                                color=(ui.Color(148, 148, 148, 150) if state.pomodoro.is_active else ui.Color(148, 163, 184, 150)),
+                            ),
                         ],
                         radar_axes,
                         size=246,
@@ -636,7 +640,7 @@ def draw_dashboard(state: HibiState) -> None:
                         ui.line_chart(
                             "perf_area_chart",
                             [
-                                ui.Series("Local Work (hrs)", trend_work, color=state.work_heatmap_color),
+                                ui.Series("Local Work (hrs)", trend_work, color=state.work_heatmap_display_color),
                                 ui.Series("Git Commits", trend_commits),
                             ],
                             width=ui.FILL,
@@ -658,7 +662,7 @@ def draw_dashboard(state: HibiState) -> None:
                         ui.bar_chart(
                             "perf_bar_chart",
                             [
-                                ui.Series("Local Work (hrs)", trend_work, color=state.work_heatmap_color),
+                                ui.Series("Local Work (hrs)", trend_work, color=state.work_heatmap_display_color),
                                 ui.Series("Git Commits", trend_commits),
                             ],
                             width=ui.FILL,

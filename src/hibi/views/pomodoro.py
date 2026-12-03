@@ -4,9 +4,9 @@ Brings the iconic monochrome architectural stage of `yazdanctx/pomodorus`
 to Hibi:
 - Pitch-black `#000000` stage (adapts cleanly to Light Mode), warm `#44403c` 1px borders,
   `0px` sharp corners, giant tabular clocks (`۲۵:۰۰` in Persian / `25:00` in English),
-  and `rose-500` (`#f43f5e`) reserved exclusively for live & ringing escalation.
+  and the user's own app accent reserved exclusively for live & ringing escalation.
 - Seamless Task Picker bar (`یه تسک انتخاب کن`) with search & inline task creation.
-- Confirmed transitions: Ringing screen counts up in `rose-500` (`+۰۰:۰۱`), credits
+- Confirmed transitions: Ringing screen counts up in the accent color (`+۰۰:۰۱`), credits
   nominal work immediately, and deducts ring time from the earned break.
 - Open-ended Blackhole (`∞`) focus mode + 3-second Fast Demo mode + 7d/30d/90d Focus Profile.
 """
@@ -62,8 +62,8 @@ class _PomoPalette:
     primary_bg: ui.Color
     primary_hover: ui.Color
     primary_fg: ui.Color
-    rose: ui.Color
-    rose_dim: ui.Color
+    accent: ui.Color
+    accent_dim: ui.Color
 
 
 def _palette_for(state: HibiState) -> _PomoPalette:
@@ -71,7 +71,14 @@ def _palette_for(state: HibiState) -> _PomoPalette:
 
     While a session is live the whole app adopts the pitch-black monochrome
     style regardless of the user theme, so the view stays on the dark stage too.
+    The escalation color follows the user's own app accent, read live from the
+    active theme (never a hardcoded rose).
     """
+    acc = ui.Color(244, 63, 94, 255)
+    ui_ctx = ui.try_get_current_ui()
+    if ui_ctx is not None:
+        c = ui_ctx.theme[ui.Token.ACCENT]
+        acc = ui.Color(c.r, c.g, c.b, 255)
     if state.theme == "light" and not state.pomodoro.is_active:
         return _PomoPalette(
             bg=ui.Color(250, 250, 249, 255),
@@ -84,10 +91,10 @@ def _palette_for(state: HibiState) -> _PomoPalette:
             primary_bg=ui.Color(18, 18, 18, 255),
             primary_hover=ui.Color(42, 42, 42, 255),
             primary_fg=ui.Color(255, 255, 255, 255),
-            rose=ui.Color(244, 63, 94, 255),
-            rose_dim=ui.Color(244, 63, 94, 38),
+            accent=acc,
+            accent_dim=ui.Color(acc.r, acc.g, acc.b, 38),
         )
-    # Exact Pomodorus pitch-black palette (`oklch(0 0 0)` + `hsl(24 6% 25%)` + `rose-500`)
+    # Exact Pomodorus pitch-black palette (`oklch(0 0 0)` + `hsl(24 6% 25%)` + the user's accent)
     return _PomoPalette(
         bg=ui.Color(0, 0, 0, 255),
         surface=ui.Color(8, 8, 8, 255),
@@ -99,8 +106,8 @@ def _palette_for(state: HibiState) -> _PomoPalette:
         primary_bg=ui.Color(235, 235, 235, 255),
         primary_hover=ui.Color(255, 255, 255, 255),
         primary_fg=ui.Color(0, 0, 0, 255),
-        rose=ui.Color(244, 63, 94, 255),
-        rose_dim=ui.Color(244, 63, 94, 42),
+        accent=acc,
+        accent_dim=ui.Color(acc.r, acc.g, acc.b, 42),
     )
 
 
@@ -115,7 +122,7 @@ def _sharp_button(
     *,
     width: ui.SizeLike = 160.0,
     height: float = 40.0,
-    variant: str = "outline",  # "primary" | "outline" | "ghost" | "rose"
+    variant: str = "outline",  # "primary" | "outline" | "ghost" | "accent"
     icon: str = "",
     selected: bool = False,
     disabled: bool = False,
@@ -135,10 +142,10 @@ def _sharp_button(
             bg = _fade(pal.primary_hover if hov else pal.primary_bg)
             txt_c = _fade(pal.primary_fg)
             ctx.draw_rect(r, bg, radius=0.0)
-        elif variant == "rose":
-            bg = pal.rose_dim if hov else pal.bg
-            bdr = _fade(pal.rose)
-            txt_c = _fade(pal.rose)
+        elif variant == "accent":
+            bg = pal.accent_dim if hov else pal.bg
+            bdr = _fade(pal.accent)
+            txt_c = _fade(pal.accent)
             ctx.draw_rect_border(r, bg, bdr, 1.0, radius=0.0)
         elif variant == "ghost":
             if hov or selected:
@@ -180,8 +187,8 @@ def _draw_nav_timer_badge(
 ) -> bool:
     """Exact Pomodorus NavBar timer badge with 3-stage escalation:
     - Idle: `⏱ Timer / تایمر`
-    - Running: `rose-500` scan frame icon + muted tabular countdown (`24:57`)
-    - Ringing: full `rose-500` border + bell + `+00:01` count-up
+    - Running: accent scan frame icon + muted tabular countdown (`24:57`)
+    - Ringing: full accent border + bell + `+00:01` count-up
     """
     pomo = state.pomodoro
     sess = pomo.session
@@ -209,8 +216,8 @@ def _draw_nav_timer_badge(
         txt = format_pomo_clock(sess.remaining_seconds(now), fa=fa)
 
     def _paint(ctx: ui.UI, r: ui.Rect) -> None:
-        bdr = pal.rose if ringing else (pal.fg if active else pal.border)
-        bg = pal.rose_dim if ringing else (pal.hover if active else pal.bg)
+        bdr = pal.accent if ringing else (pal.fg if active else pal.border)
+        bg = pal.accent_dim if ringing else (pal.hover if active else pal.bg)
         ctx.draw_rect_border(r, bg, bdr, 1.0, radius=0.0)
 
         m = ctx.measure_text(txt, font=ui.FontRole.MEDIUM, size=13.5)
@@ -219,11 +226,11 @@ def _draw_nav_timer_badge(
         iy = r.y + (r.h - 14.0) * 0.5
 
         if ringing:
-            ctx.draw_icon(ui.Icon.BELL, (sx, iy, 15.0, 15.0), pal.rose, size=14.0)
-            ctx.draw_text(txt, (sx + 23.0, r.y + (r.h - m.height) * 0.5), pal.rose, size=13.5, font=ui.FontRole.MEDIUM)
+            ctx.draw_icon(ui.Icon.BELL, (sx, iy, 15.0, 15.0), pal.accent, size=14.0)
+            ctx.draw_text(txt, (sx + 23.0, r.y + (r.h - m.height) * 0.5), pal.accent, size=13.5, font=ui.FontRole.MEDIUM)
         else:
-            # Pomodorus running Scan icon in `rose-500` (4 corner brackets), digits in muted/fg!
-            ic = pal.rose
+            # Pomodorus running Scan icon in the accent color (4 corner brackets), digits in muted/fg!
+            ic = pal.accent
             bx, by, bs = sx + 1.0, iy + 1.0, 12.0
             arm = 3.5
             # Top-left, top-right, bottom-left, bottom-right scan corners
@@ -785,7 +792,7 @@ def _draw_intervals_dialog(state: HibiState, pal: _PomoPalette) -> None:
                 pal,
                 width=155.0,
                 height=34.0,
-                variant="rose" if pomo.fast_mode else "outline",
+                variant="accent" if pomo.fast_mode else "outline",
                 icon=ui.Icon.ZAP,
                 selected=pomo.fast_mode,
                 font_size=12.5,
@@ -949,9 +956,9 @@ def _draw_ringing_screen(
             ui.icon(ui.Icon.BELL, size=28, color=pal.muted_fg)
             ui.text(headline, font=ui.FontRole.DISPLAY, size=32.0)
 
-        # Giant `rose-500` Count-UP Ring Clock (`+۰۰:۰۱` / `+00:01`)
+        # Giant accent Count-UP Ring Clock (`+۰۰:۰۱` / `+00:01`)
         ring_txt = format_pomo_ring(sess.ring_elapsed_seconds(now), fa=fa)
-        _draw_giant_clock("pomo_ringing_clk", ring_txt, pal.rose, size=76.0)
+        _draw_giant_clock("pomo_ringing_clk", ring_txt, pal.accent, size=76.0)
 
         # Square Cycle Dots (`■ ■ □ □`)
         _draw_cycle_dots(pomo.cycle_count, pomo.per_cycle, pal)

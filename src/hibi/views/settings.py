@@ -138,7 +138,7 @@ def draw_settings(state: HibiState) -> None:
 
                     with ui.card(width=ui.FILL, pad=24, gap=18):
                         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-                            ui.icon(ui.Icon.CLOCK, size=20, color=state.work_heatmap_color)
+                            ui.icon(ui.Icon.CLOCK, size=20, color=state.work_heatmap_display_color)
                             with ui.column(gap=2):
                                 ui.heading(f"{tr(state, 'work_time')} & Heatmap Palette", level=3)
                                 ui.muted("Configure your daily focus target and custom color for the 52-week Work Hours heatmap.")

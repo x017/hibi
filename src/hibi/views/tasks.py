@@ -689,7 +689,10 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
             col_tasks = [t for t in board_tasks if t["col"] == col_key]
             dot_hex = KANBAN_COL_DOTS.get(col_key, "#3b82f6")
 
-            with kb.column(col_label, len(col_tasks), dot=hex_to_color(dot_hex), width=278.0) as col_scope:
+            # While a Pomodoro session is live the whole app goes Pomodorus
+            # monochrome, so the column dots collapse to grey too.
+            dot_col = ui.Color(163, 163, 163, 255) if state.pomodoro.is_active else hex_to_color(dot_hex)
+            with kb.column(col_label, len(col_tasks), dot=dot_col, width=278.0) as col_scope:
                 if col_scope.add_clicked:
                     _kb_quick_col = "" if _kb_quick_col == col_key else col_key
                     _kb_quick_title = ""

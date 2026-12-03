@@ -253,7 +253,6 @@ def _draw_sidebar(state: HibiState) -> None:
     now = time.monotonic()
     p_sess = state.pomodoro.session
     fa = state.is_rtl
-    rose_col = ui.Color(244, 63, 94, 255)
 
     with ui.column(
         width=242,
@@ -290,7 +289,7 @@ def _draw_sidebar(state: HibiState) -> None:
 
         ui.spacer()
 
-        # Live Pomodoro / Work Time Sidebar Card (with Pomodorus `rose-500` escalation)
+        # Live Pomodoro / Work Time Sidebar Card (accent escalation)
         with ui.card(id="sidebar_work_card", width=ui.FILL, pad=14, gap=8):
             if p_sess is not None:
                 ringing = p_sess.is_ringing(now)
@@ -298,7 +297,7 @@ def _draw_sidebar(state: HibiState) -> None:
                     ui.icon(
                         ui.Icon.BELL if ringing else ui.Icon.CLOCK,
                         size=15,
-                        color=rose_col,
+                        color=ui.Color.ACCENT,
                     )
                     ui.label(tr(state, "nav_pomodoro"))
                     ui.spacer()
@@ -311,7 +310,7 @@ def _draw_sidebar(state: HibiState) -> None:
                 with ui.row(width=ui.FILL, direction=ui.TextDirection.LTR):
                     if ringing:
                         clk = format_pomo_ring(p_sess.ring_elapsed_seconds(now), fa=fa)
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=rose_col, tabular=True)
+                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=ui.Color.ACCENT, tabular=True)
                     elif p_sess.is_blackhole:
                         clk = f"∞ {format_pomo_elapsed_clock(p_sess.elapsed_seconds(now), fa=fa)}"
                         ui.text(clk, font=ui.FontRole.DISPLAY, size=20.0, tabular=True)
@@ -423,15 +422,16 @@ _POMODORUS_MONO: dict[ui.Token, ui.Color] = {
     ui.Token.BORDER: ui.Color(68, 64, 60, 255),  # warm #44403c
     ui.Token.BORDER_SUBTLE: ui.Color(45, 42, 40, 255),
     ui.Token.BORDER_STRONG: ui.Color(102, 96, 88, 255),
-    ui.Token.ACCENT: ui.Color(244, 63, 94, 255),  # rose-500
-    ui.Token.ACCENT_STRONG: ui.Color(251, 113, 133, 255),  # rose-400
-    ui.Token.ACCENT_SUBTLE: ui.Color(244, 63, 94, 56),
-    ui.Token.ACCENT_FOREGROUND: ui.Color(255, 255, 255, 255),
-    ui.Token.SUCCESS: ui.Color(85, 214, 159, 255),
-    ui.Token.WARNING: ui.Color(242, 189, 104, 255),
-    ui.Token.DANGER: ui.Color(244, 63, 94, 255),  # escalation shares the rose
-    ui.Token.INFO: ui.Color(124, 196, 240, 255),
-    ui.Token.CONTROL_ON: ui.Color(244, 63, 94, 255),
+    # The ACCENT / ACCENT_STRONG / ACCENT_SUBTLE / ACCENT_FOREGROUND /
+    # CONTROL_ON / FOCUS_RING tokens are deliberately NOT pinned: they follow
+    # the user's own accent (the style block always set_accent()s it), so the
+    # accent stays the single hue on the monochrome stage. Every decorative
+    # color nexa derives from semantic tones or the series palette is pinned
+    # to greys instead.
+    ui.Token.SUCCESS: ui.Color(163, 163, 163, 255),
+    ui.Token.WARNING: ui.Color(163, 163, 163, 255),
+    ui.Token.DANGER: ui.Color(163, 163, 163, 255),
+    ui.Token.INFO: ui.Color(163, 163, 163, 255),
     ui.Token.CONTROL_GLYPH: ui.Color(255, 255, 255, 255),
     ui.Token.CONTROL_TRACK: ui.Color(53, 53, 53, 255),
     ui.Token.CONTROL_TRACK_HOVER: ui.Color(64, 64, 64, 255),
@@ -441,12 +441,12 @@ _POMODORUS_MONO: dict[ui.Token, ui.Color] = {
     ui.Token.ACTIVE: ui.Color(242, 242, 242, 19),
     ui.Token.SCRIM: ui.Color(0, 0, 0, 140),
     ui.Token.FOCUS_RING: ui.Color(244, 63, 94, 255),
-    ui.Token.SERIES_1: ui.Color(115, 175, 241, 255),
-    ui.Token.SERIES_2: ui.Color(231, 147, 108, 255),
-    ui.Token.SERIES_3: ui.Color(90, 194, 153, 255),
-    ui.Token.SERIES_4: ui.Color(163, 160, 241, 255),
-    ui.Token.SERIES_5: ui.Color(209, 162, 79, 255),
-    ui.Token.SERIES_6: ui.Color(225, 140, 181, 255),
+    ui.Token.SERIES_1: ui.Color(230, 230, 230, 255),
+    ui.Token.SERIES_2: ui.Color(196, 196, 196, 255),
+    ui.Token.SERIES_3: ui.Color(163, 163, 163, 255),
+    ui.Token.SERIES_4: ui.Color(138, 138, 138, 255),
+    ui.Token.SERIES_5: ui.Color(115, 115, 115, 255),
+    ui.Token.SERIES_6: ui.Color(89, 89, 89, 255),
 }
 
 
@@ -456,8 +456,8 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
 
     has_native_app = app is not None and getattr(app, "_app", None) is not None
     # While a Pomodoro session is live the whole app adopts the Pomodorus
-    # pitch-black monochrome style with a rose accent; when it ends the
-    # palette spring-animates back to the user's chosen theme/accent.
+    # pitch-black monochrome style; when it ends the palette spring-animates
+    # back to the user's chosen theme/accent.
     pomo_live = state.pomodoro.is_active
     style_key = (state.theme, state.accent, pomo_live)
     if _APPLIED_STYLE.get(ctx) != style_key:
@@ -470,10 +470,10 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
                 assert app is not None
                 app.follow_system_theme(False)
             ctx.set_theme(ui.ThemeMode.LIGHT if state.theme == "light" else ui.ThemeMode.DARK)
-        if pomo_live:
-            ctx.set_accent(ui.Accent.ROSE)
-        else:
-            ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
+        # The accent always follows the user's own choice — including while a
+        # session is live, where it is the only hue on the Pomodorus
+        # monochrome stage (every other decorative token is pinned grey).
+        ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
 
     if pomo_live:
         theme = ctx.theme

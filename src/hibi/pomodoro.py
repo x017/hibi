@@ -4,7 +4,7 @@ Implements Pomodorus's core invariants:
 - Derived clock states: Idle -> Running -> Ringing (confirmed transitions; nothing auto-advances).
 - Exact nominal focus credit the moment a Pomodoro reaches 00:00 (ring time is never focus time).
 - Ring time comes out of the earned break (`surviving_break = break_duration - ring_elapsed`).
-- Snapshotted break durations per Pomodoro, live `per_cycle` dot tracking, and `rose-500` escalation.
+- Snapshotted break durations per Pomodoro, live `per_cycle` dot tracking, and accent escalation.
 - Open-ended Blackhole (`∞`) session mode with a 16-hour credit cap.
 - Zero-asset synthesized two-tone `880Hz -> 1320Hz` sine chime every 3 seconds while ringing.
 """

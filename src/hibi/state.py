@@ -118,6 +118,19 @@ class HibiState:
     def work_heatmap_color(self) -> ui.Color:
         return hex_to_color(self.work_heatmap_hex)
 
+    @property
+    def work_heatmap_display_color(self) -> ui.Color:
+        """Display variant of the work-heatmap color for decorative reads.
+
+        While a Pomodoro session is live the whole app goes Pomodorus
+        monochrome, so every decorative color read (KPI sparks, card icons,
+        heatmap cells, chart series) collapses to grey. The real
+        user-chosen color stays available for the pickers/presets.
+        """
+        if self.pomodoro.is_active:
+            return ui.Color(163, 163, 163, 255)
+        return self.work_heatmap_color
+
     def set_work_heatmap_color(self, c: ui.Color) -> None:
         hx = color_to_hex(c)
         if hx != self.work_heatmap_hex:
