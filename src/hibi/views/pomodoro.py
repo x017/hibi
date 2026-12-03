@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, timedelta
-import math
 import time
 
 import nexa as ui
@@ -104,41 +103,6 @@ def _palette_for(state: HibiState) -> _PomoPalette:
 # ---------------------------------------------------------------------------
 # Custom Sharp-Cornered (`radius=0`) Pomodorus Canvas Primitives
 # ---------------------------------------------------------------------------
-
-def _draw_tomato_emblem(pal: _PomoPalette, is_ringing: bool, now: float) -> bool:
-    """Vector Pomodorus tomato mark (outline body + 3 stem/leaf curves). Clickable."""
-    pulse = 0.65 + 0.35 * math.sin(now * 6.0) if is_ringing else 1.0
-    col = ui.Color(pal.rose.r, pal.rose.g, pal.rose.b, int(255 * pulse)) if is_ringing else pal.fg
-
-    def _paint(ctx: ui.UI, r: ui.Rect) -> None:
-        cx = r.x + r.w * 0.5
-        cy = r.y + r.h * 0.56
-        rad = min(r.w, r.h) * 0.34
-        # Tomato circular body
-        ctx.draw_arc((cx, cy), rad, 0.0, math.tau, col, thickness=2.2)
-        # Crown stem + left/right organic leaves
-        top_y = cy - rad
-        ctx.draw_line((cx, top_y + 2.0), (cx + 1.0, top_y - 6.0), col, thickness=2.0)
-        ctx.draw_bezier(
-            (cx, top_y + 2.0),
-            (cx - 5.0, top_y - 4.0),
-            (cx - 9.0, top_y - 1.5),
-            (cx - 11.0, top_y + 2.5),
-            col,
-            thickness=1.9,
-        )
-        ctx.draw_bezier(
-            (cx, top_y + 2.0),
-            (cx + 5.0, top_y - 4.0),
-            (cx + 9.0, top_y - 1.5),
-            (cx + 11.0, top_y + 2.5),
-            col,
-            thickness=1.9,
-        )
-
-    res = ui.canvas("pomo_tomato_mark", 36.0, 36.0, paint=_paint)
-    return res.clicked
-
 
 def _sharp_button(
     btn_id: str,
@@ -371,7 +335,6 @@ def draw_pomodoro(state: HibiState) -> None:
     state.pomodoro.tick(now=now)
     pal = _palette_for(state)
     sess = state.pomodoro.session
-    ringing = sess is not None and sess.is_ringing(now)
 
     with ui.column(
         width=ui.FILL,
@@ -423,10 +386,7 @@ def draw_pomodoro(state: HibiState) -> None:
                 ):
                     state.pomodoro.set_sound_enabled(not state.pomodoro.sound_enabled)
 
-                ui.spacer()
-
-                if _draw_tomato_emblem(pal, is_ringing=ringing, now=now):
-                    state.pomo_tab = 0
+                # (Pomodorus tomato emblem removed per user request)
 
             # --- Active Tab Content ---
             if state.pomo_tab == 1:

@@ -404,7 +404,7 @@ def _draw_sidebar(state: HibiState) -> None:
 
 import weakref
 
-_APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str]]" = weakref.WeakKeyDictionary()
+_APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str, bool]]" = weakref.WeakKeyDictionary()
 
 
 def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
@@ -412,7 +412,10 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
     locale_manager.sync(ctx, state.language)
 
     has_native_app = app is not None and getattr(app, "_app", None) is not None
-    style_key = (state.theme, state.accent)
+    # While a Pomodoro session is live the whole app shifts to one unified rose
+    # accent (spring-animates back to the user's chosen accent when idle).
+    pomo_live = state.pomodoro.is_active
+    style_key = (state.theme, state.accent, pomo_live)
     if _APPLIED_STYLE.get(ctx) != style_key:
         _APPLIED_STYLE[ctx] = style_key
         if state.theme == "system" and has_native_app:
@@ -423,7 +426,10 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
                 assert app is not None
                 app.follow_system_theme(False)
             ctx.set_theme(ui.ThemeMode.LIGHT if state.theme == "light" else ui.ThemeMode.DARK)
-        ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
+        if pomo_live:
+            ctx.set_accent(ui.Accent.ROSE)
+        else:
+            ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
 
     state.pomodoro.tick(play_audio=has_native_app)
 
