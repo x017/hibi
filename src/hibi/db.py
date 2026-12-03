@@ -28,6 +28,12 @@ DEFAULT_TAGS: list[str] = [
 _TASK_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\[([ xX])\]\s+")
 
 
+# Reserved always-available Personal workspace: a project-shaped space with no
+# Git repository attached, for everyday tasks, notes, and focus sessions.
+PERSONAL_PROJECT_ID = "personal"
+PERSONAL_PROJECT_NAME = "Personal"
+
+
 def new_id() -> str:
     return uuid.uuid4().hex[:8]
 
@@ -123,6 +129,7 @@ class Database:
         self._cache: dict[tuple[Any, ...], Any] = {}
         self._init_schema()
         self._migrate_schema()
+        self.ensure_personal_workspace()
 
     def _commit(self) -> None:
         self.conn.commit()
@@ -288,6 +295,20 @@ class Database:
         self._commit()
         return pid
 
+    def ensure_personal_workspace(self) -> None:
+        """Seed the reserved Personal workspace row exactly once (idempotent).
+
+        It lives in the regular ``projects`` table with an empty ``repo_path``
+        (no Git repository attached) and a reserved id so every view, the
+        command palette, work logs, and Pomodoro sessions treat it like any
+        other workspace.
+        """
+        self.conn.execute(
+            "INSERT OR IGNORE INTO projects (id, name, repo_path, github_url, created_at, last_opened_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (PERSONAL_PROJECT_ID, PERSONAL_PROJECT_NAME, "", "", now_iso(), now_iso()),
+        )
+        self._commit()
+
     def update_project(
         self,
         project_id: str,
@@ -316,6 +337,8 @@ class Database:
         self._commit()
 
     def delete_project(self, project_id: str) -> None:
+        if project_id == PERSONAL_PROJECT_ID:
+            return  # The reserved Personal workspace can never be deleted.
         self.conn.execute("DELETE FROM tasks WHERE project_id = ?", (project_id,))
         self.conn.execute("DELETE FROM notes WHERE project_id = ?", (project_id,))
         self.conn.execute("DELETE FROM work_logs WHERE project_id = ?", (project_id,))

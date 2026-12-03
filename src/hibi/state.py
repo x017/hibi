@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 import nexa as ui
 
-from .db import Database
+from .db import Database, PERSONAL_PROJECT_ID
 from .git_info import GitStats, inspect_repo
 from .i18n import tr
 from .pomodoro import PomodoroEngine
@@ -186,10 +186,18 @@ class HibiState:
 
     def refresh_git(self) -> None:
         proj = self.active_project
-        if proj:
+        # Empty repo_path (the Personal workspace) must never inspect the CWD —
+        # Path("") resolves to "." and would scrape whatever folder Hibi launched in.
+        if proj and proj["repo_path"]:
             self.git_stats = inspect_repo(proj["repo_path"])
         else:
             self.git_stats = GitStats()
+
+    def open_personal_workspace(self) -> None:
+        """Open the reserved Personal workspace (seeding it if needed)."""
+        self.db.ensure_personal_workspace()
+        self.select_project(PERSONAL_PROJECT_ID)
+        self.current_view = "dashboard"
 
     # --- Work Time Tracker ---
     def start_work(self, task_id: str = "", task_title: str = "") -> None:

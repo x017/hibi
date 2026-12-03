@@ -9,7 +9,7 @@ import unittest
 import nexa as ui
 
 from hibi.app import render_hibi
-from hibi.db import Database, compute_markdown_checklist, dump_tags, parse_tags
+from hibi.db import Database, PERSONAL_PROJECT_ID, compute_markdown_checklist, dump_tags, parse_tags
 from hibi.git_info import (
     git_checkout_branch,
     git_commit,
@@ -569,6 +569,59 @@ class HibiUpgradeTests(unittest.TestCase):
                 self.assertIn("114", seen_new_texts[-1])
             finally:
                 app.close()
+
+    def test_personal_workspace_seed_guard_and_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "personal.db")
+            # Auto-seeded exactly once, reserved id, no Git repo attached
+            pids = [p["id"] for p in db.list_projects()]
+            self.assertIn(PERSONAL_PROJECT_ID, pids)
+            personal = next(p for p in db.list_projects() if p["id"] == PERSONAL_PROJECT_ID)
+            self.assertEqual(personal["repo_path"], "")
+            db.ensure_personal_workspace()
+            self.assertEqual(sum(1 for p in db.list_projects() if p["id"] == PERSONAL_PROJECT_ID), 1)
+            # The reserved Personal workspace can never be deleted
+            db.delete_project(PERSONAL_PROJECT_ID)
+            self.assertIn(PERSONAL_PROJECT_ID, [p["id"] for p in db.list_projects()])
+
+            # Startup (no active project) renders the Personal card; opening it
+            # must never scrape the CWD repo's Git stats (repo_path is empty)
+            db.add_task(PERSONAL_PROJECT_ID, "Buy oat milk", tags=["errand"])
+            db.add_note(
+                PERSONAL_PROJECT_ID,
+                title="Journal",
+                folder="Daily",
+                content="# Today\n- [x] Walked\n",
+                tags=["journal"],
+                pinned=True,
+            )
+            fresh_state = HibiState(db=db)
+            self.assertEqual(fresh_state.active_project_id, "")
+            app = ui.App("Startup Personal", width=1320, height=860, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, fresh_state, app=app), max_frames=2)
+                # Persian startup renders the localized Personal card too
+                fresh_state.set_language("fa")
+                app.run(lambda ctx: render_hibi(ctx, fresh_state, app=app), max_frames=2)
+                fresh_state.set_language("en")
+            finally:
+                app.close()
+
+            fresh_state.open_personal_workspace()
+            self.assertEqual(fresh_state.active_project_id, PERSONAL_PROJECT_ID)
+            self.assertEqual(fresh_state.current_view, "dashboard")
+            self.assertFalse(fresh_state.git_stats.valid)
+            self.assertEqual(len(db.list_tasks(PERSONAL_PROJECT_ID)), 1)
+            self.assertEqual(len(db.list_notes(PERSONAL_PROJECT_ID)), 1)
+
+            # Every main view renders headless with the personal workspace active
+            for view_name in ("dashboard", "pomodoro", "tasks", "git", "notes", "settings"):
+                app2 = ui.App(f"Personal {view_name}", width=1400, height=880, theme=ui.ThemeMode.DARK, headless=True)
+                try:
+                    app2.run(lambda ctx: render_hibi(ctx, fresh_state, app=app2), max_frames=2)
+                finally:
+                    app2.close()
+            db.conn.close()
 
 
 class PomodoroEngineTests(unittest.TestCase):

@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 import nexa as ui
 
-from ..git_info import inspect_repo
+from ..git_info import GitStats, inspect_repo
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, rtl_input, split_git_url, tr
 from ..state import WORK_HEATMAP_PRESETS, HibiState, color_to_hex, format_duration, hex_to_color
 
@@ -184,7 +184,7 @@ def draw_dashboard(state: HibiState) -> None:
                     _edit_git_link = not _edit_git_link
 
                 if ui.button(tr(state, "refresh_git"), icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.SECONDARY):
-                    state.git_stats = inspect_repo(proj["repo_path"])
+                    state.refresh_git()
                     state.notify("Git repository refreshed", ui.Tone.ACCENT)
 
             # --- Collapsible Git Link Bar ---
@@ -404,7 +404,11 @@ def draw_dashboard(state: HibiState) -> None:
                                         _selected_date = _py_to_ui_date(hm_start_py + timedelta(days=clicked_c))
                                         _month_view_date = _selected_date
                                 else:
-                                    ui.muted("Folder is not a valid Git repository.")
+                                    ui.muted(
+                                        "Personal workspace — no Git repository attached."
+                                        if not proj["repo_path"]
+                                        else "Folder is not a valid Git repository."
+                                    )
 
                             # Heatmap 2: User Local Work Hours (2-line header so controls never truncate!)
                             with ui.card(id="dash_work_hm_card", width=ui.FILL, pad=22, gap=14):

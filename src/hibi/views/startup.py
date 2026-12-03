@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import nexa as ui
 
+from ..db import PERSONAL_PROJECT_ID
 from ..git_info import inspect_repo
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, rtl_input, split_git_url, tr
 from ..state import HibiState, format_duration
@@ -36,7 +37,7 @@ def _autofill_from_repo(folder: str) -> None:
 def draw_startup(state: HibiState) -> None:
     global _new_name, _new_path, _git_prefix_idx, _git_slug, _last_autofilled_path, _picker_open
 
-    projects = state.db.list_projects()
+    projects = [p for p in state.db.list_projects() if p["id"] != PERSONAL_PROJECT_ID]
     total_local_work = state.db.user_total_work_seconds()
 
     with ui.scroll("startup_scroll", width=ui.FILL, height=ui.FILL):
@@ -161,6 +162,25 @@ def draw_startup(state: HibiState) -> None:
                             pid = state.db.add_project(cwd_repo.name, str(cwd_repo), gh)
                             state.select_project(pid)
                             state.current_view = "dashboard"
+
+            # Personal Workspace Card — tasks, notes & focus without a Git repo
+            with ui.card(id="startup_personal_card", width=920, pad=20, gap=12):
+                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+                    ui.icon(ui.Icon.NOTEBOOK_PEN, size=22, color=ui.Color.ACCENT)
+                    with ui.column(gap=3, width=ui.GROW()):
+                        ui.heading(tr(state, "personal_workspace"), level=3)
+                        ui.muted(tr(state, "personal_workspace_desc"))
+                    personal_tasks = state.db.list_tasks(PERSONAL_PROJECT_ID)
+                    personal_notes = state.db.list_notes(PERSONAL_PROJECT_ID)
+                    personal_secs = state.db.project_total_work_seconds(PERSONAL_PROJECT_ID)
+                    ui.badge(
+                        f"Tasks {sum(1 for t in personal_tasks if t['completed'])}/{len(personal_tasks)}",
+                        tone=ui.Tone.NEUTRAL,
+                    )
+                    ui.badge(f"Notes {len(personal_notes)}", tone=ui.Tone.NEUTRAL)
+                    ui.badge(f"{tr(state, 'work_time')}: {format_duration(personal_secs)}", tone=ui.Tone.ACCENT)
+                    if ui.button(tr(state, "open"), icon=ui.Icon.ARROW_RIGHT, variant=ui.ButtonVariant.PRIMARY):
+                        state.open_personal_workspace()
 
             # Existing Projects List
             with ui.column(width=920, gap=14):
