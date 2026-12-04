@@ -87,6 +87,7 @@ class HibiState:
     workspace_tab: int = 0
     font_scale: float = 1.0
     ui_font: str = ""
+    rtl_font: str = ""
     mono_font: str = ""
     corner_radius: str = "default"
     ui_density: str = "default"
@@ -119,6 +120,7 @@ class HibiState:
         except ValueError:
             self.font_scale = 1.0
         self.ui_font = self.db.get_setting("ui_font", "")
+        self.rtl_font = self.db.get_setting("rtl_font", "")
         self.mono_font = self.db.get_setting("mono_font", "")
         cr = self.db.get_setting("corner_radius", "default")
         self.corner_radius = cr if cr in RADIUS_PRESETS else "default"
@@ -259,6 +261,12 @@ class HibiState:
             self.ui_font = clean
             self.db.set_setting("ui_font", clean)
 
+    def set_rtl_font(self, spec: str) -> None:
+        clean = (spec or "").strip()
+        if clean != self.rtl_font:
+            self.rtl_font = clean
+            self.db.set_setting("rtl_font", clean)
+
     def set_mono_font(self, spec: str) -> None:
         clean = (spec or "").strip()
         if clean != self.mono_font:
@@ -292,6 +300,7 @@ class HibiState:
         self.set_theme("dark")
         self.set_accent("blue")
         self.set_ui_font("")
+        self.set_rtl_font("")
         self.set_mono_font("")
         self.set_corner_radius("default")
         self.set_ui_density("default")

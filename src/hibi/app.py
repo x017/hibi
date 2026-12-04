@@ -705,6 +705,7 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
         state.language,
         ui_font=state.ui_font,
         mono_font=state.mono_font,
+        rtl_font=state.rtl_font,
     )
     ctx.set_font_scale(state.font_scale)
     # Capture/CLI run in other processes: invalidate cached rows when SQLite

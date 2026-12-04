@@ -526,20 +526,49 @@ _SKIP_SYMBOL_KEYWORDS = (
 )
 
 
+_PERSIAN_NATIVE_KEYWORDS = (
+    "vazir",
+    "iransans",
+    "iran sans",
+    "yekan",
+    "sahel",
+    "shabnam",
+    "samim",
+    "estedad",
+    "tanha",
+    "parastoo",
+    "nahid",
+    "gandom",
+    "mikhak",
+    "lalezar",
+    "noto naskh arabic",
+    "noto sans arabic",
+    "noto kufi arabic",
+    "sf arabic",
+    "geeza",
+    "amiri",
+    "cairo",
+    "tajawal",
+    "almarai",
+)
+
+
 @dataclass(frozen=True)
 class SystemFontFamily:
     family: str
     regular_path: str
     bold_path: str
     is_mono: bool
+    supports_rtl: bool = False
+    is_persian_native: bool = False
     source: str = "system"  # "system" | "bundled"
 
 
 _CACHED_SYSTEM_FONTS: Optional[list[SystemFontFamily]] = None
 
 
-def read_sfnt_metadata(path: Path) -> Optional[tuple[str, str, bool]]:
-    """Inspect SFNT headers -> ``(family, subfamily, is_mono)`` or ``None`` if bitmap-only/invalid."""
+def read_sfnt_metadata(path: Path) -> Optional[tuple[str, str, bool, bool]]:
+    """Inspect SFNT headers -> ``(family, subfamily, is_mono, supports_rtl)`` or ``None``."""
     try:
         with path.open("rb") as fh:
             head = fh.read(12)
@@ -584,6 +613,18 @@ def read_sfnt_metadata(path: Path) -> Optional[tuple[str, str, bool]]:
                     if len(post_fixed) == 4 and struct.unpack(">I", post_fixed)[0] != 0:
                         is_mono = True
 
+            supports_rtl = False
+            if b"OS/2" in tables:
+                off, ln = tables[b"OS/2"]
+                if ln >= 58:
+                    fh.seek(off + 42)
+                    ur_bytes = fh.read(16)
+                    if len(ur_bytes) == 16:
+                        ur1, ur2, ur3, _ur4 = struct.unpack(">IIII", ur_bytes)
+                        # Bit 13 of ur1 = Arabic (0600-06FF); Presentation Forms B (ur2 bit 31) & A (ur3 bit 3)
+                        if (ur1 & (1 << 13)) or (ur2 & (1 << 31)) or (ur3 & (1 << 3)):
+                            supports_rtl = True
+
             family, subfam = "", ""
             pref_fam, pref_sub = "", ""
             if b"name" in tables:
@@ -626,7 +667,9 @@ def read_sfnt_metadata(path: Path) -> Optional[tuple[str, str, bool]]:
             sub_out = (pref_sub or subfam or "Regular").strip()
             if not fam_out or fam_out.startswith("."):
                 return None
-            return fam_out, sub_out, is_mono
+            if any(k in fam_out.lower() for k in _PERSIAN_NATIVE_KEYWORDS):
+                supports_rtl = True
+            return fam_out, sub_out, is_mono, supports_rtl
     except OSError:
         return None
 
@@ -679,10 +722,11 @@ def discover_system_fonts(
         meta = read_sfnt_metadata(p)
         if meta is None:
             continue
-        fam, sub, is_mono = meta
+        fam, sub, is_mono, supports_rtl = meta
         fam_low = fam.lower()
         if any(skip in fam_low for skip in _SKIP_SYMBOL_KEYWORDS):
             continue
+        is_fa_native = any(k in fam_low for k in _PERSIAN_NATIVE_KEYWORDS)
         ttc_penalty = 4 if p.suffix.lower() == ".ttc" else 0
         r_rank = (_regular_rank(sub, p.stem)[0] + ttc_penalty, len(p.stem))
         b_rank = (_bold_rank(sub, p.stem)[0] + ttc_penalty, len(p.stem))
@@ -694,6 +738,8 @@ def discover_system_fonts(
                 "reg": (r_rank, str(p)),
                 "bold": (b_rank, str(p)),
                 "is_mono": is_mono,
+                "supports_rtl": supports_rtl,
+                "is_persian_native": is_fa_native,
                 "source": "system",
             }
         else:
@@ -703,6 +749,10 @@ def discover_system_fonts(
                 entry["bold"] = (b_rank, str(p))
             if is_mono:
                 entry["is_mono"] = True
+            if supports_rtl:
+                entry["supports_rtl"] = True
+            if is_fa_native:
+                entry["is_persian_native"] = True
 
     # Always offer bundled Noto Sans JP as a selectable font even on bare systems
     bundled_jp = Path(__file__).parent / "assets" / "NotoSansJP.ttf"
@@ -712,6 +762,8 @@ def discover_system_fonts(
             "reg": ((0, 0), str(bundled_jp)),
             "bold": ((0, 0), str(bundled_jp)),
             "is_mono": False,
+            "supports_rtl": False,
+            "is_persian_native": False,
             "source": "bundled",
         }
 
@@ -721,6 +773,8 @@ def discover_system_fonts(
             regular_path=v["reg"][1],
             bold_path=v["bold"][1],
             is_mono=bool(v["is_mono"]),
+            supports_rtl=bool(v["supports_rtl"]),
+            is_persian_native=bool(v["is_persian_native"]),
             source=v["source"],
         )
         for v in buckets.values()

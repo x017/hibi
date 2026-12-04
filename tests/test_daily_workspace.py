@@ -553,6 +553,20 @@ class DailyWorkspaceTests(unittest.TestCase):
                     if "Serif" in alt_fam.family or "Mono" in alt_fam.family:
                         self.assertNotAlmostEqual(w_default, w_alt, places=1)
 
+                    # Hot-swap Persian / RTL font independently (both in EN specimen/inputs and FA primary UI)
+                    rtl_fams = [f for f in families if f.supports_rtl]
+                    if rtl_fams:
+                        picked_rtl = next((f for f in rtl_fams if f.is_mono), rtl_fams[0])
+                        state.set_rtl_font(f"family:{picked_rtl.family}")
+                        state.set_language("fa")
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        fa_w_custom = ctx.measure_text("سلام دنیا", size=16.0, font=ui.FontRole.BODY).width
+                        self.assertGreater(fa_w_custom, 10.0)
+                        ctx.end_frame()
+                        state.set_rtl_font("")
+                        state.set_language("en")
+
                     # Render all 5 Settings tabs (0..4) with 0 DB writes and <25ms per frame
                     state.current_view = "settings"
                     state.set_theme("preset:tokyo-night")

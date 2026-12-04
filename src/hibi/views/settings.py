@@ -56,6 +56,7 @@ _theme_export_picker_open: bool = False
 
 # --- Font Picker Dialog State ---
 _ui_font_picker_open: bool = False
+_rtl_font_picker_open: bool = False
 _mono_font_picker_open: bool = False
 
 
@@ -443,7 +444,7 @@ def _draw_themes_and_creator_tab(state: HibiState) -> None:
 
 
 def _draw_fonts_and_interface_tab(state: HibiState) -> None:
-    global _ui_font_picker_open, _mono_font_picker_open
+    global _ui_font_picker_open, _rtl_font_picker_open, _mono_font_picker_open
 
     families = discover_system_fonts()
 
@@ -460,6 +461,24 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
         ui_labels.append(format_font_spec_label(state.ui_font))
     cur_ui_idx = ui_specs.index(state.ui_font) if state.ui_font in ui_specs else 0
 
+    # Build Persian / RTL font options (Persian-native families first, then RTL-capable system fonts)
+    rtl_capable = sorted(
+        [f for f in families if f.supports_rtl],
+        key=lambda f: (0 if f.is_persian_native else 1, 1 if f.is_mono else 0, f.family.lower()),
+    )
+    rtl_specs: list[str] = [""]
+    rtl_labels: list[str] = [f"Auto-Detect System RTL ({locale_manager.rtl_font_name})"]
+    for fam in rtl_capable:
+        spec = f"family:{fam.family}"
+        prefix = "[Persian] " if fam.is_persian_native else "[RTL] "
+        mono_tag = " · Mono" if fam.is_mono else ""
+        rtl_specs.append(spec)
+        rtl_labels.append(f"{prefix}{fam.family}{mono_tag}")
+    if state.rtl_font and state.rtl_font not in rtl_specs:
+        rtl_specs.append(state.rtl_font)
+        rtl_labels.append(format_font_spec_label(state.rtl_font))
+    cur_rtl_idx = rtl_specs.index(state.rtl_font) if state.rtl_font in rtl_specs else 0
+
     # Build Monospace font options (monospace families listed first!)
     mono_sorted = sorted(families, key=lambda f: (0 if f.is_mono else 1, f.family.lower()))
     mono_specs: list[str] = [""]
@@ -474,15 +493,25 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
         mono_labels.append(format_font_spec_label(state.mono_font))
     cur_mono_idx = mono_specs.index(state.mono_font) if state.mono_font in mono_specs else 0
 
+    fa = state.is_rtl
     # --- 1) System Font Selection & Custom Font Files ---
     with ui.card(width=ui.FILL, pad=24, gap=18):
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, wrap=True):
             ui.icon(ui.Icon.TYPE, size=20, color=ui.Color.ACCENT)
             with ui.column(gap=2, width=ui.GROW()):
-                ui.heading("System Fonts & Typography Roles", level=3)
-                ui.muted("Pick any installed system font or .ttf/.otf file; Japanese (日々) and Persian (RTL) fallbacks stay attached.")
-            ui.badge(f"{len(families)} system families", tone=ui.Tone.INFO)
-            if ui.button("Rescan Fonts", icon=ui.Icon.REFRESH_CW, size=ui.ControlSize.SM, variant=ui.ButtonVariant.OUTLINE):
+                ui.heading("فونت‌های سیستم و تایپوگرافی" if fa else "System Fonts & Typography Roles", level=3)
+                ui.muted(
+                    "انتخاب مستقل فونت فارسی، فونت انگلیسی/لاتین و فونت کدنویسی (یا بارگذاری فایل .ttf / .otf)."
+                    if fa
+                    else "Independently choose your Latin UI font, Persian / RTL font, and Monospace code font."
+                )
+            ui.badge(f"{len(families)} families · {len(rtl_capable)} RTL", tone=ui.Tone.INFO)
+            if ui.button(
+                "اسکن مجدد" if fa else "Rescan Fonts",
+                icon=ui.Icon.REFRESH_CW,
+                size=ui.ControlSize.SM,
+                variant=ui.ButtonVariant.OUTLINE,
+            ):
                 refreshed = discover_system_fonts(force_refresh=True)
                 state.notify(f"Discovered {len(refreshed)} scalable font families", ui.Tone.SUCCESS)
 
@@ -491,8 +520,12 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
         # Interface Font (BODY + MEDIUM + DISPLAY)
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
-                ui.label("Interface & Reading Font")
-                ui.muted("Used for headings, navigation, tasks, cards, and Markdown prose.")
+                ui.label("فونت رابط انگلیسی و لاتین" if fa else "Interface & Reading Font (English / Latin)")
+                ui.muted(
+                    "برای متون انگلیسی، تیترها و یادداشت‌های لاتین استفاده می‌شود."
+                    if fa
+                    else "Used for headings, navigation, tasks, cards, and Markdown prose."
+                )
             new_ui_idx = ui.combobox(
                 "st_ui_font_combo",
                 ui_labels,
@@ -502,10 +535,10 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
             )
             if new_ui_idx != cur_ui_idx and 0 <= new_ui_idx < len(ui_specs):
                 state.set_ui_font(ui_specs[new_ui_idx])
-            if ui.button("Load .ttf/.otf", icon=ui.Icon.FOLDER_OPEN, variant=ui.ButtonVariant.OUTLINE):
+            if ui.button("فایل .ttf/.otf" if fa else "Load .ttf/.otf", icon=ui.Icon.FOLDER_OPEN, variant=ui.ButtonVariant.OUTLINE):
                 _ui_font_picker_open = True
             if state.ui_font:
-                if ui.button("Reset", variant=ui.ButtonVariant.GHOST):
+                if ui.button("پیش‌فرض" if fa else "Reset", variant=ui.ButtonVariant.GHOST):
                     state.set_ui_font("")
 
         if _ui_font_picker_open:
@@ -526,11 +559,58 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
 
         ui.separator()
 
+        # Persian / RTL Font (فونت فارسی / راست‌به‌چپ)
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
+            with ui.column(gap=4, width=ui.GROW()):
+                ui.label("فونت فارسی و راست‌به‌چپ" if fa else "Persian / RTL Font · فونت فارسی")
+                ui.muted(
+                    "برای محیط فارسی، یادداشت‌ها و ورودی‌های متصل فارسی (مانند Vazirmatn، IRANSans، Sahel، Shabnam)."
+                    if fa
+                    else "Used across Persian (RTL) mode, mixed Persian notes/inputs, and HarfBuzz connected shaping (e.g. Vazirmatn, IRANSans, Sahel)."
+                )
+            new_rtl_idx = ui.combobox(
+                "st_rtl_font_combo",
+                rtl_labels,
+                cur_rtl_idx,
+                placeholder="Search Persian / RTL fonts...",
+                width=290,
+            )
+            if new_rtl_idx != cur_rtl_idx and 0 <= new_rtl_idx < len(rtl_specs):
+                state.set_rtl_font(rtl_specs[new_rtl_idx])
+            with ui.id_scope("rtl_fp_scope"):
+                if ui.button("فایل .ttf/.otf" if fa else "Load .ttf/.otf", icon=ui.Icon.FOLDER_OPEN, variant=ui.ButtonVariant.OUTLINE):
+                    _rtl_font_picker_open = True
+                if state.rtl_font:
+                    if ui.button("پیش‌فرض" if fa else "Reset", variant=ui.ButtonVariant.GHOST):
+                        state.set_rtl_font("")
+
+        if _rtl_font_picker_open:
+            rf_res = ui.file_picker(
+                "st_rtl_font_file_dlg",
+                str(Path.home()),
+                title="Choose Persian / RTL Font (.ttf / .otf — e.g. Vazirmatn, IRANSans, Sahel)",
+                filter=".ttf,.otf",
+            )
+            if rf_res.confirmed:
+                fp = Path(rf_res.path).expanduser()
+                if fp.is_file():
+                    state.set_rtl_font(f"file:{fp}")
+                    state.notify(f"Loaded Persian / RTL font: {fp.name}", ui.Tone.SUCCESS)
+                _rtl_font_picker_open = False
+            elif not rf_res.open:
+                _rtl_font_picker_open = False
+
+        ui.separator()
+
         # Monospace Font (MONO)
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
-                ui.label("Code, Diff & Timer Monospace Font")
-                ui.muted("Used in Git diffs, blame, Markdown code blocks, and Pomodoro/Work digital clocks.")
+                ui.label("فونت کدنویسی، دیف و تایمر" if fa else "Code, Diff & Timer Monospace Font")
+                ui.muted(
+                    "برای بلوک‌های کد مارک‌داون، تغییرات گیت و ساعت دیجیتال پومودورو استفاده می‌شود."
+                    if fa
+                    else "Used in Git diffs, blame, Markdown code blocks, and Pomodoro/Work digital clocks."
+                )
             new_mono_idx = ui.combobox(
                 "st_mono_font_combo",
                 mono_labels,
@@ -541,10 +621,10 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
             if new_mono_idx != cur_mono_idx and 0 <= new_mono_idx < len(mono_specs):
                 state.set_mono_font(mono_specs[new_mono_idx])
             with ui.id_scope("mono_fp_scope"):
-                if ui.button("Load .ttf/.otf", icon=ui.Icon.FOLDER_OPEN, variant=ui.ButtonVariant.OUTLINE):
+                if ui.button("فایل .ttf/.otf" if fa else "Load .ttf/.otf", icon=ui.Icon.FOLDER_OPEN, variant=ui.ButtonVariant.OUTLINE):
                     _mono_font_picker_open = True
                 if state.mono_font:
-                    if ui.button("Reset", variant=ui.ButtonVariant.GHOST):
+                    if ui.button("پیش‌فرض" if fa else "Reset", variant=ui.ButtonVariant.GHOST):
                         state.set_mono_font("")
 
         if _mono_font_picker_open:
@@ -566,14 +646,22 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
         ui.separator()
 
         # Live Typography Specimen Card
+        rtl_preview_font = locale_manager.rtl_font_for_ctx()
         with ui.card(id="font_live_specimen_card", width=ui.FILL, pad=16, gap=8):
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
                 ui.muted("LIVE SPECIMEN PREVIEW")
                 ui.spacer()
                 ui.badge(f"UI: {format_font_spec_label(state.ui_font, default_label='Nexa Sans')}", tone=ui.Tone.NEUTRAL)
+                ui.badge(f"Persian: {locale_manager.active_rtl_label(state.rtl_font)}", tone=ui.Tone.ACCENT if state.rtl_font else ui.Tone.NEUTRAL)
                 ui.badge(f"Mono: {format_font_spec_label(state.mono_font, default_label='Nexa Mono')}", tone=ui.Tone.NEUTRAL)
             ui.heading("Hibi — 日々 · Craft calm momentum every single day.", level=3)
-            ui.text("The quick brown fox jumps over 0123456789 · قبل از شروع تمرکز · 日本語と英語の調和")
+            ui.text("The quick brown fox jumps over 0123456789 · 日本語と英語の調和")
+            ui.text(
+                "نمونه فونت فارسی · برنامه‌ریزی روزانه، تمرکز عمیق و یادداشت‌نویسی — ۰۱۲۳۴۵۶۷۸۹",
+                font=rtl_preview_font,
+                direction=ui.TextDirection.RTL,
+                width=ui.FILL,
+            )
             ui.text(
                 "def focus_block(task_id: str, minutes: int = 25) -> str:  return f'{task_id} -> 00:{minutes:02d}:00'",
                 font=ui.FontRole.MONO,
@@ -750,13 +838,20 @@ def draw_settings(state: HibiState) -> None:
                                 tone=ui.Tone.SUCCESS if locale_manager.jp_font_loaded else ui.Tone.INFO,
                             )
                             ui.badge(
-                                f"RTL Font: {locale_manager.rtl_font_name}",
-                                tone=ui.Tone.INFO,
+                                f"Persian / RTL: {locale_manager.active_rtl_label(state.rtl_font)}",
+                                tone=ui.Tone.ACCENT if state.rtl_font else ui.Tone.INFO,
                             )
                             ui.badge(
                                 "HarfBuzz Shaping Ready" if locale_manager.shaping_supported else "Fallback Shaping",
                                 tone=ui.Tone.SUCCESS if locale_manager.shaping_supported else ui.Tone.WARNING,
                             )
+                            if ui.button(
+                                "Choose Persian Font",
+                                icon=ui.Icon.TYPE,
+                                size=ui.ControlSize.SM,
+                                variant=ui.ButtonVariant.OUTLINE,
+                            ):
+                                _settings_tab = 2
 
                     with ui.card(width=ui.FILL, pad=24, gap=18):
                         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):

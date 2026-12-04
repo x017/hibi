@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 import weakref
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import nexa as ui
 from nexa import fonts
@@ -340,11 +340,11 @@ def tr(lang_or_state: Any, key: str, default: str = "") -> str:
 
 
 class LocaleFontManager:
-    """Initializes JP/RTL fallback fonts, caches font discovery, and hot-swaps UI/Mono system fonts."""
+    """Initializes JP/RTL fallback fonts, caches font discovery, and hot-swaps UI/Persian/Mono system fonts."""
 
     def __init__(self) -> None:
         self._applied_lang: "weakref.WeakKeyDictionary[ui.UI, str]" = weakref.WeakKeyDictionary()
-        self._applied_fonts: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str]]" = weakref.WeakKeyDictionary()
+        self._applied_fonts: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str, str, str]]" = weakref.WeakKeyDictionary()
         self._ctx_meta: "weakref.WeakKeyDictionary[ui.UI, dict[str, Any]]" = weakref.WeakKeyDictionary()
         self._rtl_font_checked: bool = False
         self._rtl_font_path: Any = None
@@ -362,6 +362,13 @@ class LocaleFontManager:
         self._ensure_font_info()
         return self._rtl_font_path.name if self._rtl_font_path is not None else "System default"
 
+    def active_rtl_label(self, rtl_spec: str = "") -> str:
+        clean = (rtl_spec or "").strip()
+        if clean:
+            from .customization import format_font_spec_label
+            return format_font_spec_label(clean, default_label=self.rtl_font_name)
+        return f"Auto ({self.rtl_font_name})"
+
     @property
     def jp_font_path(self) -> Path:
         return Path(__file__).parent / "assets" / "NotoSansJP.ttf"
@@ -375,28 +382,54 @@ class LocaleFontManager:
         self._ensure_font_info()
         return self._shaping_supported
 
-    def _load_cached_font(self, ctx: ui.UI, meta: dict[str, Any], path_str: str) -> Optional[int]:
-        cache: dict[str, int] = meta["loaded_paths"]
-        if path_str in cache:
-            return cache[path_str]
+    def rtl_font_for_ctx(self, ctx: Optional[ui.UI] = None) -> Union[ui.FontRole, int]:
+        target = ctx if ctx is not None else get_current_ui()
+        meta = self._ctx_meta.get(target)
+        if meta is not None:
+            return meta.get("active_rtl_fid", ui.FontRole.BODY)
+        return ui.FontRole.BODY
+
+    def _load_cached_combo(
+        self,
+        ctx: ui.UI,
+        meta: dict[str, Any],
+        path_str: str,
+        fallbacks: tuple[int, ...],
+    ) -> Optional[int]:
+        cache: dict[tuple[str, tuple[int, ...]], int] = meta["loaded_combos"]
+        key = (path_str, fallbacks)
+        if key in cache:
+            return cache[key]
         try:
             fid = ctx.font_load_file(path_str)
             if fid < 0:
                 return None
-            for fb_fid in meta["fallbacks"]:
-                ctx.font_add_fallback(fid, fb_fid)
-            cache[path_str] = fid
+            seen_fb: set[int] = {fid}
+            for fb_fid in fallbacks:
+                if fb_fid >= 0 and fb_fid not in seen_fb:
+                    seen_fb.add(fb_fid)
+                    ctx.font_add_fallback(fid, fb_fid)
+            cache[key] = fid
             return fid
         except Exception:
             return None
 
-    def sync(self, ctx: ui.UI, language: str, *, ui_font: str = "", mono_font: str = "") -> None:
+    def sync(
+        self,
+        ctx: ui.UI,
+        language: str,
+        *,
+        ui_font: str = "",
+        mono_font: str = "",
+        rtl_font: str = "",
+    ) -> None:
         if not ctx.raw_handle:
             return
         self._ensure_font_info()
         meta = self._ctx_meta.get(ctx)
         if meta is None:
-            fallbacks: list[int] = []
+            jp_fid: Optional[int] = None
+            auto_rtl_fid: Optional[int] = None
             defaults = (16, 17, 18, 19)
             # Bundled static TrueType font, OFL licensed. Covers kana, kanji,
             # and the 日々 wordmark without relying on fontconfig or downloads.
@@ -408,44 +441,98 @@ class LocaleFontManager:
                         defaults = (fid - 5, fid - 4, fid - 3, fid - 2)
                     if fid >= 0:
                         self._jp_font_loaded = True
-                        fallbacks.append(fid)
+                        jp_fid = fid
                 except Exception:
                     pass
             if self._rtl_font_path is not None:
                 try:
                     fid = ctx.font_load_file(self._rtl_font_path)
-                    if fid >= 5 and not fallbacks:
+                    if fid >= 5 and jp_fid is None:
                         defaults = (fid - 5, fid - 4, fid - 3, fid - 2)
                     if fid >= 0:
-                        fallbacks.append(fid)
+                        auto_rtl_fid = fid
                 except Exception:
                     pass
-            for fb_fid in fallbacks:
-                for base_fid in {0, 1, 2, 3, *defaults}:
-                    try:
-                        ctx.font_add_fallback(base_fid, fb_fid)
-                    except Exception:
-                        pass
+            for fb_fid in (jp_fid, auto_rtl_fid):
+                if fb_fid is not None:
+                    for base_fid in {0, 1, 2, 3, *defaults}:
+                        try:
+                            ctx.font_add_fallback(base_fid, fb_fid)
+                        except Exception:
+                            pass
             meta = {
                 "defaults": defaults,
-                "fallbacks": fallbacks,
-                "loaded_paths": {},
+                "jp_fid": jp_fid,
+                "auto_rtl_fid": auto_rtl_fid,
+                "active_rtl_fid": ui.FontRole.BODY,
+                "loaded_combos": {},
             }
             self._ctx_meta[ctx] = meta
 
-        font_key = ((ui_font or "").strip(), (mono_font or "").strip())
+        lang_code = "fa" if language == "fa" else "en"
+        font_key = (
+            lang_code,
+            (ui_font or "").strip(),
+            (mono_font or "").strip(),
+            (rtl_font or "").strip(),
+        )
         if self._applied_fonts.get(ctx) != font_key:
             self._applied_fonts[ctx] = font_key
             from .customization import resolve_font_spec
 
             def_body, def_med, def_disp, def_mono = meta["defaults"]
-            ui_spec, mono_spec = font_key
+            jp_fid = meta["jp_fid"]
+            auto_rtl_fid = meta["auto_rtl_fid"]
+            _, ui_spec, mono_spec, rtl_spec = font_key
 
             ui_resolved = resolve_font_spec(ui_spec) if ui_spec else None
+            rtl_resolved = resolve_font_spec(rtl_spec) if rtl_spec else None
+
+            # Prepare standalone RTL font ID (with Latin UI + JP fallbacks so mixed strings render completely)
+            base_latin_fb = def_body
             if ui_resolved is not None:
-                reg_p, bold_p = ui_resolved
-                reg_fid = self._load_cached_font(ctx, meta, reg_p)
-                bold_fid = self._load_cached_font(ctx, meta, bold_p) if bold_p != reg_p else reg_fid
+                latin_only = self._load_cached_combo(
+                    ctx,
+                    meta,
+                    ui_resolved[0],
+                    tuple(x for x in (jp_fid,) if x is not None),
+                )
+                if latin_only is not None:
+                    base_latin_fb = latin_only
+
+            chosen_rtl_reg: Optional[int] = auto_rtl_fid
+            chosen_rtl_bold: Optional[int] = auto_rtl_fid
+            if rtl_resolved is not None:
+                rtl_fbs = tuple(x for x in (base_latin_fb, jp_fid) if x is not None)
+                r_reg = self._load_cached_combo(ctx, meta, rtl_resolved[0], rtl_fbs)
+                r_bold = (
+                    self._load_cached_combo(ctx, meta, rtl_resolved[1], rtl_fbs)
+                    if rtl_resolved[1] != rtl_resolved[0]
+                    else r_reg
+                )
+                if r_reg is not None:
+                    chosen_rtl_reg = r_reg
+                    chosen_rtl_bold = r_bold if r_bold is not None else r_reg
+
+            # Expose active Persian/RTL font ID for RTL inputs, textareas & specimen previews
+            if rtl_resolved is not None and chosen_rtl_reg is not None:
+                meta["active_rtl_fid"] = chosen_rtl_reg
+            else:
+                meta["active_rtl_fid"] = ui.FontRole.BODY
+
+            # In Persian (RTL) mode with an explicit Persian font chosen, make it the primary UI face
+            if lang_code == "fa" and rtl_resolved is not None and chosen_rtl_reg is not None:
+                ctx.font_set_role(ui.FontRole.BODY, chosen_rtl_reg)
+                ctx.font_set_role(ui.FontRole.MEDIUM, chosen_rtl_bold or chosen_rtl_reg)
+                ctx.font_set_role(ui.FontRole.DISPLAY, chosen_rtl_bold or chosen_rtl_reg)
+            elif ui_resolved is not None:
+                ui_fbs = tuple(x for x in (chosen_rtl_reg, jp_fid) if x is not None)
+                reg_fid = self._load_cached_combo(ctx, meta, ui_resolved[0], ui_fbs)
+                bold_fid = (
+                    self._load_cached_combo(ctx, meta, ui_resolved[1], ui_fbs)
+                    if ui_resolved[1] != ui_resolved[0]
+                    else reg_fid
+                )
                 if reg_fid is not None:
                     b_fid = bold_fid if bold_fid is not None else reg_fid
                     ctx.font_set_role(ui.FontRole.BODY, reg_fid)
@@ -462,12 +549,12 @@ class LocaleFontManager:
 
             mono_resolved = resolve_font_spec(mono_spec) if mono_spec else None
             if mono_resolved is not None:
-                m_fid = self._load_cached_font(ctx, meta, mono_resolved[0])
+                mono_fbs = tuple(x for x in (chosen_rtl_reg, jp_fid) if x is not None)
+                m_fid = self._load_cached_combo(ctx, meta, mono_resolved[0], mono_fbs)
                 ctx.font_set_role(ui.FontRole.MONO, m_fid if m_fid is not None else def_mono)
             else:
                 ctx.font_set_role(ui.FontRole.MONO, def_mono)
 
-        lang_code = "fa" if language == "fa" else "en"
         if self._applied_lang.get(ctx) != lang_code:
             self._applied_lang[ctx] = lang_code
             if lang_code == "fa":
@@ -526,6 +613,7 @@ def _wrap_shaped_lines(
     text: str,
     max_w: float,
     font_size: float,
+    font_ref: Union[ui.FontRole, int] = ui.FontRole.BODY,
 ) -> list[tuple[str, int, int]]:
     """Wrap ``text`` into ``(line_str, byte_start, byte_end)`` tuples using shaped widths."""
     out: list[tuple[str, int, int]] = []
@@ -541,7 +629,7 @@ def _wrap_shaped_lines(
             cur_start = byte_pos
             for w in words[1:]:
                 cand = f"{cur} {w}"
-                if ctx.measure_text(cand, size=font_size, font=ui.FontRole.BODY).width <= max_w:
+                if ctx.measure_text(cand, size=font_size, font=font_ref).width <= max_w:
                     cur = cand
                 else:
                     cur_b = len(cur.encode("utf-8"))
@@ -560,8 +648,9 @@ def _paint_single_line_rtl(ctx: ui.UI, canvas_rect: ui.Rect, cid: int, area_id: 
         ctx.request_wakeup(0.01)
         return
 
+    fref = locale_manager.rtl_font_for_ctx(ctx)
     cursor, anchor, _sx, _sy, focus = _read_edit_state(ctx, cid)
-    m = ctx.measure_text(shown, size=fsize, font=ui.FontRole.BODY)
+    m = ctx.measure_text(shown, size=fsize, font=fref)
     fh = (m.ascent - m.descent) if (m.ascent - m.descent) > 0 else fsize * 1.25
     ty = ar.y + (ar.h - fh) * 0.5
     # Right-align inside the input field; if text overflows width, keep the active left end in view
@@ -574,17 +663,17 @@ def _paint_single_line_rtl(ctx: ui.UI, canvas_rect: ui.Rect, cid: int, area_id: 
 
         if focus > 0.5 and cursor != anchor:
             s0, s1 = min(cursor, anchor), max(cursor, anchor)
-            w0 = ctx.measure_text(_byte_prefix_str(shown, s0), size=fsize, font=ui.FontRole.BODY).width
-            w1 = ctx.measure_text(_byte_prefix_str(shown, s1), size=fsize, font=ui.FontRole.BODY).width
+            w0 = ctx.measure_text(_byte_prefix_str(shown, s0), size=fsize, font=fref).width
+            w1 = ctx.measure_text(_byte_prefix_str(shown, s1), size=fsize, font=fref).width
             sel_x0 = tx + max(0.0, m.width - w1)
             sel_x1 = tx + max(0.0, m.width - w0)
             if sel_x1 > sel_x0:
                 ctx.draw_rect((sel_x0, ty - 1.0, sel_x1 - sel_x0, fh + 2.0), ui.Color(59, 130, 246, 68), radius=3.0)
 
-        ctx.draw_text(shown, (tx, ty), ui.Color.FOREGROUND, size=fsize, font=ui.FontRole.BODY)
+        ctx.draw_text(shown, (tx, ty), ui.Color.FOREGROUND, size=fsize, font=fref)
 
         if focus > 0.5 and cursor == anchor:
-            pw = ctx.measure_text(_byte_prefix_str(shown, cursor), size=fsize, font=ui.FontRole.BODY).width
+            pw = ctx.measure_text(_byte_prefix_str(shown, cursor), size=fsize, font=fref).width
             cx = max(ar.x + 1.0, min(ar.x + ar.w - 2.0, tx + m.width - pw))
             ctx.draw_rect((cx, ty, 1.5, fh), ui.Color.ACCENT, radius=0.75)
     ctx.push_clip(canvas_rect)
@@ -660,12 +749,13 @@ def rtl_textarea(id: str, value: str, **kwargs: Any) -> str:
                 c.request_wakeup(0.01)
                 return
 
+            fref = locale_manager.rtl_font_for_ctx(c)
             cursor, anchor, _sx, scroll_y, focus = _read_edit_state(c, cid)
             fsize = 13.0
             line_h = fsize * 1.5
-            m0 = c.measure_text("آ", size=fsize, font=ui.FontRole.BODY)
+            m0 = c.measure_text("آ", size=fsize, font=fref)
             fh = (m0.ascent - m0.descent) if (m0.ascent - m0.descent) > 0 else fsize * 1.25
-            wrapped = _wrap_shaped_lines(c, shown, ar.w - 6.0, fsize)
+            wrapped = _wrap_shaped_lines(c, shown, ar.w - 6.0, fsize, fref)
 
             c.pop_clip()
             with c.clip_scope(ar):
@@ -676,12 +766,12 @@ def rtl_textarea(id: str, value: str, **kwargs: Any) -> str:
                         continue
                     ty = ly + (line_h - fh) * 0.5
                     line_rtl = has_rtl_chars(ln) or not ln.strip()
-                    lm = c.measure_text(ln, size=fsize, font=ui.FontRole.BODY) if ln else m0
+                    lm = c.measure_text(ln, size=fsize, font=fref) if ln else m0
                     lw = lm.width if ln else 0.0
                     lx = (ar.x + max(2.0, ar.w - lw - 2.0)) if line_rtl else (ar.x + 2.0)
 
                     if ln:
-                        c.draw_text(ln, (lx, ty), ui.Color.FOREGROUND, size=fsize, font=ui.FontRole.BODY)
+                        c.draw_text(ln, (lx, ty), ui.Color.FOREGROUND, size=fsize, font=fref)
 
                     if focus > 0.5 and cursor == anchor:
                         is_last = idx == len(wrapped) - 1
@@ -693,7 +783,7 @@ def rtl_textarea(id: str, value: str, **kwargs: Any) -> str:
                             pw = c.measure_text(
                                 _byte_prefix_str(ln, sub_bytes),
                                 size=fsize,
-                                font=ui.FontRole.BODY,
+                                font=fref,
                             ).width
                             cx = (lx + lw - pw) if line_rtl else (lx + pw)
                             cx = max(ar.x + 1.0, min(ar.x + ar.w - 2.0, cx))
