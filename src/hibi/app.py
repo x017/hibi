@@ -6,6 +6,7 @@ import nexa as ui
 
 from .git_info import git_stage_all
 from .i18n import locale_manager, tr
+from .platform import is_android
 from .pomodoro import format_pomo_clock, format_pomo_elapsed_clock, format_pomo_ring
 from .state import ACCENT_MAP, HibiState, format_duration
 from .views.dashboard import draw_dashboard
@@ -533,6 +534,15 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
 
 
 def main() -> None:
+    if is_android():
+        # p4a/Kivy packaged build: Kivy owns the window & event loop; nexa
+        # renders offscreen (see hibi.android_host). The desktop App below
+        # cannot open a native window on Android.
+        from .android_host import run as _run_android
+
+        _run_android()
+        return
+
     state = HibiState()
     app = ui.App(
         "Hibi — 日々",

@@ -9,6 +9,7 @@ import nexa as ui
 from .db import Database, PERSONAL_PROJECT_ID
 from .git_info import GitStats, inspect_repo
 from .i18n import tr
+from .platform import is_android
 from .pomodoro import PomodoroEngine
 
 

@@ -5,6 +5,7 @@ import nexa as ui
 
 from ..git_info import GitStats, inspect_repo
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, rtl_input, split_git_url, tr
+from ..platform import is_android
 from ..state import WORK_HEATMAP_PRESETS, HibiState, color_to_hex, format_duration, hex_to_color
 
 
@@ -168,12 +169,13 @@ def draw_dashboard(state: HibiState) -> None:
 
                 if proj.get("github_url"):
                     _, gh_slug = split_git_url(proj["github_url"])
-                    if ui.button(
-                        gh_slug or tr(state, "open_link"),
-                        icon=ui.Icon.LINK,
-                        variant=ui.ButtonVariant.OUTLINE,
-                    ):
-                        ui.open_url(proj["github_url"])
+                    if not is_android():
+                        if ui.button(
+                            gh_slug or tr(state, "open_link"),
+                            icon=ui.Icon.LINK,
+                            variant=ui.ButtonVariant.OUTLINE,
+                        ):
+                            ui.open_url(proj["github_url"])
                     ui.copy_button("copy_proj_git", proj["github_url"])
 
                 if ui.button(
