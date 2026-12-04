@@ -27,7 +27,7 @@ NAV_KEYS: list[tuple[str, str, str]] = [
 ]
 
 
-def _build_commands(state: HibiState) -> tuple[list[ui.Command], list[Callable[[], None]]]:
+def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[list[ui.Command], list[Callable[[], None]]]:
     commands: list[ui.Command] = []
     handlers: list[Callable[[], None]] = []
 
@@ -212,6 +212,12 @@ def _build_commands(state: HibiState) -> tuple[list[ui.Command], list[Callable[[
         ui.Icon.SUN,
         lambda: state.set_theme("light" if state.theme != "light" else "dark"),
     )
+    add(
+        "Toggle Fullscreen (F11)",
+        "Preferences",
+        ui.Icon.MAXIMIZE_2,
+        lambda: _toggle_fullscreen(app, state),
+    )
 
     for proj in state.db.list_projects()[:8]:
         p_id = proj["id"]
@@ -226,7 +232,10 @@ def _build_commands(state: HibiState) -> tuple[list[ui.Command], list[Callable[[
     return commands, handlers
 
 
-def _handle_global_shortcuts(ctx: ui.UI, state: HibiState) -> None:
+def _handle_global_shortcuts(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
+    if ctx.shortcut(ui.Mod.NONE, ui.Key.F11):
+        _toggle_fullscreen(app, state)
+
     if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.K) or ctx.shortcut(ui.Mod.CTRL, ui.Key.K):
         state.cmd_palette_open = not state.cmd_palette_open
 
@@ -405,6 +414,161 @@ import weakref
 
 _APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str, bool]]" = weakref.WeakKeyDictionary()
 
+
+# --- Fullscreen (F11) -------------------------------------------------------
+# nexa 1.4.0 has no fullscreen API (no exported symbol, no CuiAppDesc field),
+# so the toggle goes to the OS window manager through the native window
+# handle: EWMH `_NET_WM_STATE` on X11 and user32 styles on Windows. Everything
+# is best-effort — failures surface as a toast, never an exception.
+_WIN32_FULLSCREEN_SAVE: dict[int, tuple] = {}
+
+
+def _x11_toggle_fullscreen(xid: int) -> bool:
+    """Send an EWMH `_NET_WM_STATE` toggle message for an X11 window."""
+    import ctypes
+
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_bool]
+    x11.XSendEvent.restype = ctypes.c_int
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_bool, ctypes.c_long, ctypes.c_void_p]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        root = x11.XDefaultRootWindow(dpy)
+        wm_state = x11.XInternAtom(dpy, b"_NET_WM_STATE", False)
+        fs = x11.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", False)
+        if not wm_state or not fs:
+            return False
+
+        # XEvent is 192 bytes on 64-bit Linux; XSendEvent memcpys the whole
+        # union, so the client-message struct is padded to that size.
+        class XClientMessageEvent(ctypes.Structure):
+            _fields_ = [
+                ("type", ctypes.c_int),
+                ("serial", ctypes.c_ulong),
+                ("send_event", ctypes.c_bool),
+                ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong),
+                ("message_type", ctypes.c_ulong),
+                ("format", ctypes.c_int),
+                ("data", ctypes.c_ulong * 5),
+                ("_pad", ctypes.c_ubyte * 104),
+            ]
+
+        ev = XClientMessageEvent()
+        ctypes.memset(ctypes.byref(ev), 0, ctypes.sizeof(ev))
+        ev.type = 33  # ClientMessage
+        ev.send_event = True
+        ev.display = dpy
+        ev.window = ctypes.c_ulong(xid)
+        ev.message_type = wm_state
+        ev.format = 32
+        # data.l: action 2 = toggle, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, 0, source 1 = application
+        ev.data = (ctypes.c_ulong * 5)(2, wm_state, fs, 0, 1)
+        SUBSTRUCTURE_REDIRECT = 1 << 20
+        SUBSTRUCTURE_NOTIFY = 1 << 19
+        ok = bool(x11.XSendEvent(dpy, root, False, SUBSTRUCTURE_REDIRECT | SUBSTRUCTURE_NOTIFY, ctypes.byref(ev)))
+        x11.XFlush(dpy)
+        return ok
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def _win32_toggle_fullscreen(xid: int) -> bool:
+    """Borderless fullscreen toggle for Win32 HWNDs (user32). Best-effort."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+
+    class WINDOWPLACEMENT(ctypes.Structure):
+        _fields_ = [
+            ("length", wintypes.UINT),
+            ("flags", wintypes.UINT),
+            ("showCmd", wintypes.UINT),
+            ("ptMinPosition", wintypes.POINT),
+            ("ptMaxPosition", wintypes.POINT),
+            ("rcNormalPosition", wintypes.RECT),
+        ]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    GWLP_STYLE = -16
+    WS_POPUP = 0x80000000
+    WS_VISIBLE = 0x10000000
+    SWP_FLAGS = 0x0004 | 0x0020 | 0x0100  # NOZORDER | FRAMECHANGED | SHOWWINDOW
+    MONITOR_DEFAULTTONEAREST = 2
+
+    hwnd = wintypes.HWND(int(xid))
+    get_ptr = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+    set_ptr = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+    get_ptr.restype = ctypes.c_ssize_t
+
+    saved = _WIN32_FULLSCREEN_SAVE.get(int(xid))
+    if saved is None:
+        wp = WINDOWPLACEMENT()
+        wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+        if not user32.GetWindowPlacement(hwnd, ctypes.byref(wp)):
+            return False
+        style = get_ptr(hwnd, GWLP_STYLE)
+        if not style:
+            return False
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        mon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+            return False
+        _WIN32_FULLSCREEN_SAVE[int(xid)] = (style, wp)
+        rc = mi.rcMonitor
+        set_ptr(hwnd, GWLP_STYLE, (WS_POPUP | WS_VISIBLE) & 0xFFFFFFFF)
+        return bool(user32.SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_FLAGS))
+
+    style, wp = saved
+    del _WIN32_FULLSCREEN_SAVE[int(xid)]
+    set_ptr(hwnd, GWLP_STYLE, style)
+    user32.SetWindowPlacement(hwnd, ctypes.byref(wp))
+    rc = wp.rcNormalPosition
+    return bool(user32.SetWindowPos(hwnd, None, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_FLAGS))
+
+
+def _toggle_fullscreen(app: Optional[ui.App], state: HibiState) -> None:
+    """Toggle the OS window's fullscreen state (F11 / command palette)."""
+    if app is None or getattr(app, "_app", None) is None:
+        return  # headless render (tests / offscreen) — nothing to toggle
+    xid = int(app.native_window or 0)
+    if not xid:
+        state.notify("Fullscreen is unavailable with this window backend.", ui.Tone.WARNING)
+        return
+    import sys as _sys
+
+    ok = False
+    try:
+        if _sys.platform.startswith("linux"):
+            ok = _x11_toggle_fullscreen(xid)
+        elif _sys.platform == "win32":
+            ok = _win32_toggle_fullscreen(xid)
+    except Exception:
+        ok = False
+    if ok:
+        state.notify("Fullscreen toggled (F11)", ui.Tone.ACCENT)
+    else:
+        state.notify("Fullscreen is not supported on this platform yet.", ui.Tone.WARNING)
+
 # Full Pomodorus pitch-black monochrome token set, pinned every frame while a
 # Pomodoro session is live. nexa's set_theme/set_accent spring-animate the
 # whole palette (they would otherwise pull these values back), so the writes
@@ -490,7 +654,7 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
         ctx.toast(msg, tone=tone)
         state.pending_toast = None
 
-    _handle_global_shortcuts(ctx, state)
+    _handle_global_shortcuts(ctx, state, app)
 
     if not state.active_project:
         with ui.column(
@@ -525,7 +689,7 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
                     draw_dashboard(state)
 
     if state.cmd_palette_open:
-        commands, handlers = _build_commands(state)
+        commands, handlers = _build_commands(state, app)
         is_open, chosen = ui.command_palette(state.cmd_palette_open, commands)
         state.cmd_palette_open = is_open
         if 0 <= chosen < len(handlers):

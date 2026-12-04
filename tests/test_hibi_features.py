@@ -625,6 +625,51 @@ class HibiUpgradeTests(unittest.TestCase):
             fresh_state.current_view = "dashboard"
             db.conn.close()
 
+    def test_f11_fullscreen_toggle_wiring(self) -> None:
+        from nexa._context_var import pop_current_ui, push_current_ui
+
+        from hibi.app import _handle_global_shortcuts, _toggle_fullscreen, _x11_toggle_fullscreen
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "fs.db")
+            pid = db.add_project("hibi", str(Path(".").resolve()), "https://github.com/x017/hibi")
+            state = HibiState(db=db)
+            state.select_project(pid)
+
+            # Headless / offscreen renders: no native window -> pure no-op,
+            # never a crash and never a toast.
+            _toggle_fullscreen(None, state)
+            self.assertIsNone(state.pending_toast)
+
+            # The X11 EWMH path loads libX11, builds the 192-byte event and
+            # fails gracefully without an X display (CI/sandbox) -> False.
+            result = _x11_toggle_fullscreen(123456)
+            self.assertIs(result, False)
+
+            # F11 through the global shortcut pipeline (app=None -> no-op path)
+            sw = ui.SoftwareRenderer()
+            ctx = ui.UI(renderer=sw)
+            ctx.use_system_font("DejaVu Sans")
+            tok = push_current_ui(ctx)
+            try:
+                for _ in range(2):
+                    ctx.set_viewport(1200, 800, 1.0)
+                    ctx.begin_frame()
+                    render_hibi(ctx, state)
+                    ctx.end_frame()
+                ctx.input_key(ui.Key.F11, True)
+                ctx.input_key(ui.Key.F11, False)
+                ctx.set_viewport(1200, 800, 1.0)
+                ctx.begin_frame()
+                render_hibi(ctx, state)  # shortcut fires inside -> no-op toggle
+                _handle_global_shortcuts(ctx, state, None)
+                ctx.end_frame()
+            finally:
+                pop_current_ui(tok)
+                ctx.close()
+                sw.close()
+                db.conn.close()
+
 
 class PomodoroEngineTests(unittest.TestCase):
     """PomodoroEngine: credit timing, break math, Blackhole, fast mode, steppers, formatters."""
