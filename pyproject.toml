@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "Parsa", email = "parsam280xyz@gmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.10"
 dependencies = [
     "nexa-ui"
 ]

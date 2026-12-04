@@ -8,12 +8,32 @@ You can attach Hibi to local Git repositories to track commits alongside tasks a
 
 ## Install
 
-Requires Python 3.12+ (also tested on 3.11) and `git` on `PATH` if you use Git repositories.
+Requires Python 3.10+ and `git` on `PATH` if you use Git repositories.
+
+### System-Wide or Per-User Install (`install.sh`)
+
+`install.sh` copies Hibi into an isolated virtualenv (`/usr/local/lib/hibi` or `~/.local/lib/hibi`), installs the `hibi` executable onto `PATH`, and registers desktop integration (`.desktop` launcher + quick-capture dock actions + SVG icon on Linux; `Hibi.app` bundle on macOS) without modifying your OS Python packages:
 
 ```bash
 git clone https://github.com/x017/hibi.git
 cd hibi
 
+# System-wide (/usr/local/bin/hibi + desktop entry; prompts via sudo if needed)
+./install.sh
+
+# Or per-user (~/.local/bin/hibi + ~/.local/share/applications/hibi.desktop, no sudo)
+./install.sh --user
+
+# Include optional system tray & hotkey packages (pystray, Pillow, pynput)
+./install.sh --with-tray
+
+# Uninstall binaries and desktop entry (leaves ~/.local/share/hibi/hibi.db intact)
+./install.sh --uninstall
+```
+
+### Run from Source (`uv` or `venv`)
+
+```bash
 # With uv
 uv sync
 uv run hibi

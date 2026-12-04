@@ -9,6 +9,7 @@ import os
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -714,6 +715,67 @@ class DailyWorkspaceTests(unittest.TestCase):
             finally:
                 app.close()
                 db.conn.close()
+
+    def test_system_install_script_prefix_and_uninstall(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        script = repo_root / "install.sh"
+        self.assertTrue(script.is_file())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "prefix"
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+
+            res = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "--prefix",
+                    str(prefix),
+                    "--python",
+                    sys.executable,
+                    "--skip-deps",
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            launcher = prefix / "bin" / "hibi"
+            self.assertTrue(launcher.is_file(), res.stdout + res.stderr)
+            self.assertTrue(os.access(launcher, os.X_OK))
+            if sys.platform.startswith("linux"):
+                desktop = prefix / "share" / "applications" / "hibi.desktop"
+                icon = prefix / "share" / "icons" / "hicolor" / "scalable" / "apps" / "hibi.svg"
+                self.assertTrue(desktop.is_file())
+                self.assertTrue(icon.is_file())
+                self.assertIn(f"Exec={launcher}", desktop.read_text(encoding="utf-8"))
+
+            # Verify installed launcher works from an unrelated cwd without repo PYTHONPATH
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env["HIBI_DATA_DIR"] = str(data_dir)
+            out_add = subprocess.run(
+                [str(launcher), "add", "Test system launcher tomorrow !high #cli"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(len(out_add.stdout.strip()), 8)
+            self.assertTrue((data_dir / "hibi.db").is_file())
+
+            # Uninstall removes prefix files cleanly while preserving user database
+            subprocess.run(
+                ["bash", str(script), "--prefix", str(prefix), "--uninstall"],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertFalse(launcher.exists())
+            self.assertFalse((prefix / "lib" / "hibi").exists())
+            self.assertTrue((data_dir / "hibi.db").is_file())
 
 
 if __name__ == "__main__":
