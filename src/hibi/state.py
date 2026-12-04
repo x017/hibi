@@ -6,6 +6,15 @@ from typing import Any, Optional
 
 import nexa as ui
 
+from .customization import (
+    BUILTIN_PRESET_MAP,
+    DENSITY_PRESETS,
+    RADIUS_PRESETS,
+    CustomTheme,
+    dump_custom_themes_json,
+    parse_custom_themes_json,
+    slugify_theme_id,
+)
 from .db import Database, PERSONAL_PROJECT_ID
 from .git_info import GitStats, inspect_repo
 from .i18n import tr
@@ -77,6 +86,15 @@ class HibiState:
     workspace_day: str = ""
     workspace_tab: int = 0
     font_scale: float = 1.0
+    ui_font: str = ""
+    mono_font: str = ""
+    corner_radius: str = "default"
+    ui_density: str = "default"
+    ui_motion: float = 1.0
+    sidebar_width: int = 242
+    custom_themes: list[CustomTheme] = field(default_factory=list)
+    preview_theme: Optional[CustomTheme] = None
+    settings_tab_request: int = -1
 
     # Sub-view navigation targets (addressable from Command Palette)
     pomo_tab: int = 0            # 0=Pomodoro Stage, 1=Focus Profile
@@ -100,8 +118,29 @@ class HibiState:
             self.font_scale = max(0.8, min(1.6, float(self.db.get_setting("font_scale", "1.0"))))
         except ValueError:
             self.font_scale = 1.0
+        self.ui_font = self.db.get_setting("ui_font", "")
+        self.mono_font = self.db.get_setting("mono_font", "")
+        cr = self.db.get_setting("corner_radius", "default")
+        self.corner_radius = cr if cr in RADIUS_PRESETS else "default"
+        dn = self.db.get_setting("ui_density", "default")
+        self.ui_density = dn if dn in DENSITY_PRESETS else "default"
+        try:
+            self.ui_motion = max(0.0, min(1.6, float(self.db.get_setting("ui_motion", "1.0"))))
+        except ValueError:
+            self.ui_motion = 1.0
+        try:
+            self.sidebar_width = max(200, min(310, int(float(self.db.get_setting("sidebar_width", "242")))))
+        except ValueError:
+            self.sidebar_width = 242
+        self.custom_themes = parse_custom_themes_json(self.db.get_setting("custom_themes", "[]"))
+
         self.pomodoro = PomodoroEngine(self.db)
-        self.theme = self.db.get_setting("theme", "dark")
+        raw_theme = self.db.get_setting("theme", "dark")
+        known_custom = {t.id for t in self.custom_themes}
+        if raw_theme in ("dark", "light", "system") or raw_theme in BUILTIN_PRESET_MAP or raw_theme in known_custom:
+            self.theme = raw_theme
+        else:
+            self.theme = "dark"
         self.accent = self.db.get_setting("accent", "blue")
         self.language = self.db.get_setting("language", "en")
         self.work_heatmap_hex = self.db.get_setting("work_heatmap_color", "#10b981")
@@ -115,6 +154,24 @@ class HibiState:
         valid_ids = {p["id"] for p in projects}
         if last_proj in valid_ids:
             self.select_project(last_proj)
+
+    @property
+    def active_custom_theme(self) -> Optional[CustomTheme]:
+        if self.preview_theme is not None:
+            return self.preview_theme
+        if self.theme in BUILTIN_PRESET_MAP:
+            return BUILTIN_PRESET_MAP[self.theme]
+        for ct in self.custom_themes:
+            if ct.id == self.theme:
+                return ct
+        return None
+
+    @property
+    def is_light_effective(self) -> bool:
+        ct = self.active_custom_theme
+        if ct is not None:
+            return ct.mode == "light"
+        return self.theme == "light"
 
     @property
     def is_rtl(self) -> bool:
@@ -154,9 +211,95 @@ class HibiState:
             self.db.set_setting("language", code)
 
     def set_theme(self, mode: str) -> None:
-        if mode in ("dark", "light", "system"):
-            self.theme = mode
-            self.db.set_setting("theme", mode)
+        known_custom = {t.id for t in self.custom_themes}
+        if mode in ("dark", "light", "system") or mode in BUILTIN_PRESET_MAP or mode in known_custom:
+            self.preview_theme = None
+            if mode != self.theme:
+                self.theme = mode
+                self.db.set_setting("theme", mode)
+
+    def save_custom_theme(self, theme: CustomTheme, *, activate: bool = True) -> CustomTheme:
+        norm = theme.normalized()
+        tid = norm.id if norm.id.startswith("custom:") else slugify_theme_id(norm.name)
+        saved = CustomTheme.from_dict({**norm.to_export_dict(), "id": tid}, builtin=False)
+        updated = False
+        new_list: list[CustomTheme] = []
+        for existing in self.custom_themes:
+            if existing.id == saved.id:
+                new_list.append(saved)
+                updated = True
+            else:
+                new_list.append(existing)
+        if not updated:
+            new_list.append(saved)
+        self.custom_themes = new_list
+        self.db.set_setting("custom_themes", dump_custom_themes_json(self.custom_themes))
+        self.preview_theme = None
+        if activate:
+            self.theme = saved.id
+            self.db.set_setting("theme", saved.id)
+        return saved
+
+    def delete_custom_theme(self, theme_id: str) -> bool:
+        before = len(self.custom_themes)
+        self.custom_themes = [t for t in self.custom_themes if t.id != theme_id]
+        if len(self.custom_themes) == before:
+            return False
+        self.db.set_setting("custom_themes", dump_custom_themes_json(self.custom_themes))
+        if self.preview_theme is not None and self.preview_theme.id == theme_id:
+            self.preview_theme = None
+        if self.theme == theme_id:
+            self.theme = "dark"
+            self.db.set_setting("theme", "dark")
+        return True
+
+    def set_ui_font(self, spec: str) -> None:
+        clean = (spec or "").strip()
+        if clean != self.ui_font:
+            self.ui_font = clean
+            self.db.set_setting("ui_font", clean)
+
+    def set_mono_font(self, spec: str) -> None:
+        clean = (spec or "").strip()
+        if clean != self.mono_font:
+            self.mono_font = clean
+            self.db.set_setting("mono_font", clean)
+
+    def set_corner_radius(self, preset: str) -> None:
+        if preset in RADIUS_PRESETS and preset != self.corner_radius:
+            self.corner_radius = preset
+            self.db.set_setting("corner_radius", preset)
+
+    def set_ui_density(self, preset: str) -> None:
+        if preset in DENSITY_PRESETS and preset != self.ui_density:
+            self.ui_density = preset
+            self.db.set_setting("ui_density", preset)
+
+    def set_ui_motion(self, value: float) -> None:
+        clamped = round(max(0.0, min(1.6, float(value))), 2)
+        if abs(clamped - self.ui_motion) > 0.005:
+            self.ui_motion = clamped
+            self.db.set_setting("ui_motion", str(clamped))
+
+    def set_sidebar_width(self, px: int) -> None:
+        clamped = max(200, min(310, int(px)))
+        if clamped != self.sidebar_width:
+            self.sidebar_width = clamped
+            self.db.set_setting("sidebar_width", str(clamped))
+
+    def reset_appearance_defaults(self) -> None:
+        self.preview_theme = None
+        self.set_theme("dark")
+        self.set_accent("blue")
+        self.set_ui_font("")
+        self.set_mono_font("")
+        self.set_corner_radius("default")
+        self.set_ui_density("default")
+        self.set_ui_motion(1.0)
+        self.set_sidebar_width(242)
+        if abs(self.font_scale - 1.0) > 0.001:
+            self.font_scale = 1.0
+            self.db.set_setting("font_scale", "1.0")
 
     def set_accent(self, acc: str) -> None:
         if acc in ACCENT_MAP:

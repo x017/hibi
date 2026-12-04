@@ -4,6 +4,13 @@ import time
 from typing import Callable, Optional
 import nexa as ui
 
+from .customization import (
+    BUILTIN_PRESET_THEMES,
+    DENSITY_PRESETS,
+    RADIUS_PRESETS,
+    compile_accent_tokens,
+    compile_theme_tokens,
+)
 from .git_info import git_stage_all
 from .i18n import locale_manager, tr
 from .pomodoro import format_pomo_clock, format_pomo_elapsed_clock, format_pomo_ring
@@ -237,8 +244,28 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
         "Toggle Dark / Light Theme",
         "Preferences",
         ui.Icon.SUN,
-        lambda: state.set_theme("light" if state.theme != "light" else "dark"),
+        lambda: state.set_theme("light" if not state.is_light_effective else "dark"),
     )
+    add(
+        "Customize Themes & Theme Creator",
+        "Customization",
+        ui.Icon.PALETTE,
+        lambda: (setattr(state, "current_view", "settings"), setattr(state, "settings_tab_request", 1)),
+    )
+    add(
+        "Customize System Fonts & Interface",
+        "Customization",
+        ui.Icon.TYPE,
+        lambda: (setattr(state, "current_view", "settings"), setattr(state, "settings_tab_request", 2)),
+    )
+    for preset_t in list(BUILTIN_PRESET_THEMES) + list(state.custom_themes):
+        tid = preset_t.id
+        add(
+            f"Apply Theme: {preset_t.name}",
+            "Themes",
+            ui.Icon.PALETTE,
+            lambda target=tid: state.set_theme(target),
+        )
     def _set_scale(delta: Optional[float]) -> None:
         new_scale = 1.0 if delta is None else round(max(0.8, min(1.6, state.font_scale + delta)), 2)
         state.font_scale = new_scale
@@ -315,7 +342,7 @@ def _draw_sidebar(state: HibiState) -> None:
     fa = state.is_rtl
 
     with ui.column(
-        width=242,
+        width=state.sidebar_width,
         height=ui.FILL,
         pad=16,
         gap=8,
@@ -456,14 +483,15 @@ def _draw_sidebar(state: HibiState) -> None:
                     ):
                         state.set_language("fa" if state.language == "en" else "en")
 
-                    is_dark = state.theme != "light"
+                    is_dark = not state.is_light_effective
                     if ui.icon_button(ui.Icon.SUN if is_dark else ui.Icon.MOON):
                         state.set_theme("light" if is_dark else "dark")
 
 
 import weakref
 
-_APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str, bool]]" = weakref.WeakKeyDictionary()
+_APPLIED_STYLE: "weakref.WeakKeyDictionary[ui.UI, tuple]" = weakref.WeakKeyDictionary()
+_COMPILED_THEME_CACHE: tuple[Any, dict[ui.Token, ui.Color]] = (None, {})
 
 
 # --- Fullscreen (F11) -------------------------------------------------------
@@ -671,7 +699,13 @@ _POMODORUS_MONO: dict[ui.Token, ui.Color] = {
 
 def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
     """Render one frame of Hibi into ``ctx``."""
-    locale_manager.sync(ctx, state.language)
+    global _COMPILED_THEME_CACHE
+    locale_manager.sync(
+        ctx,
+        state.language,
+        ui_font=state.ui_font,
+        mono_font=state.mono_font,
+    )
     ctx.set_font_scale(state.font_scale)
     # Capture/CLI run in other processes: invalidate cached rows when SQLite
     # reports an external commit. Throttled, including daily backup checks.
@@ -695,25 +729,70 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
     # pitch-black monochrome style; when it ends the palette spring-animates
     # back to the user's chosen theme/accent.
     pomo_live = state.pomodoro.is_active
-    style_key = (state.theme, state.accent, pomo_live)
+    custom_theme = state.active_custom_theme
+    style_key = (
+        state.theme,
+        state.accent,
+        pomo_live,
+        custom_theme.id if custom_theme is not None else "",
+        custom_theme.mode if custom_theme is not None else "",
+    )
     if _APPLIED_STYLE.get(ctx) != style_key:
         _APPLIED_STYLE[ctx] = style_key
-        if state.theme == "system" and has_native_app:
+        if custom_theme is None and state.theme == "system" and has_native_app:
             assert app is not None
             app.follow_system_theme(True)
         else:
             if has_native_app:
                 assert app is not None
                 app.follow_system_theme(False)
-            ctx.set_theme(ui.ThemeMode.LIGHT if state.theme == "light" else ui.ThemeMode.DARK)
+            target_mode = ui.ThemeMode.LIGHT if state.is_light_effective else ui.ThemeMode.DARK
+            # Bounce mode first so CUI resets any directly-written custom/Pomodoro tokens
+            ctx.set_theme(ui.ThemeMode.DARK if target_mode == ui.ThemeMode.LIGHT else ui.ThemeMode.LIGHT)
+            ctx.set_theme(target_mode)
         # The accent always follows the user's own choice — including while a
         # session is live, where it is the only hue on the Pomodorus
         # monochrome stage (every other decorative token is pinned grey).
         ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
 
+    theme = ctx.theme
+    r_ctrl, r_panel, r_surf = RADIUS_PRESETS.get(state.corner_radius, RADIUS_PRESETS["default"])
+    theme.radius_control = r_ctrl
+    theme.radius_panel = r_panel
+    theme.radius_surface = r_surf
+    c_sm, c_md, c_lg = DENSITY_PRESETS.get(state.ui_density, DENSITY_PRESETS["default"])
+    theme.control_sm = c_sm
+    theme.control_md = c_md
+    theme.control_lg = c_lg
+    theme.motion = state.ui_motion
+
     if pomo_live:
-        theme = ctx.theme
+        if custom_theme is not None:
+            for tok, col in compile_accent_tokens(custom_theme.accent, is_light=False).items():
+                theme[tok] = col
         for tok, col in _POMODORUS_MONO.items():
+            theme[tok] = col
+    elif custom_theme is not None:
+        cache_sig = (
+            custom_theme.id,
+            custom_theme.mode,
+            custom_theme.bg,
+            custom_theme.surface,
+            custom_theme.surface_raised,
+            custom_theme.surface_muted,
+            custom_theme.fg,
+            custom_theme.text_secondary,
+            custom_theme.text_muted,
+            custom_theme.border,
+            custom_theme.accent,
+            custom_theme.success,
+            custom_theme.warning,
+            custom_theme.danger,
+            custom_theme.info,
+        )
+        if _COMPILED_THEME_CACHE[0] != cache_sig:
+            _COMPILED_THEME_CACHE = (cache_sig, compile_theme_tokens(custom_theme))
+        for tok, col in _COMPILED_THEME_CACHE[1].items():
             theme[tok] = col
 
     state.pomodoro.tick(play_audio=has_native_app)
@@ -776,7 +855,7 @@ def main() -> None:
         "Hibi — 日々",
         width=1400,
         height=880,
-        theme=ui.ThemeMode.LIGHT if state.theme == "light" else ui.ThemeMode.DARK,
+        theme=ui.ThemeMode.LIGHT if state.is_light_effective else ui.ThemeMode.DARK,
         accent=ACCENT_MAP.get(state.accent, ui.Accent.BLUE),
     )
 

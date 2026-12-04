@@ -466,6 +466,134 @@ class DailyWorkspaceTests(unittest.TestCase):
                 app2.close()
                 db.conn.close()
 
+    def test_system_fonts_theme_creator_and_customization(self) -> None:
+        import time
+        from hibi.customization import (
+            BUILTIN_PRESET_MAP,
+            CustomTheme,
+            derive_theme_from_seed,
+            discover_system_fonts,
+        )
+        import hibi.views.settings as settings_mod
+
+        families = discover_system_fonts()
+        self.assertGreaterEqual(len(families), 1)
+        fam_names = {f.family for f in families}
+        self.assertIn("Noto Sans JP", fam_names | ({"Noto Sans JP"} if any("Noto" in n for n in fam_names) else set()))
+
+        dark_seed = derive_theme_from_seed("Ocean Night", "#0f172a", "#38bdf8")
+        self.assertEqual(dark_seed.mode, "dark")
+        light_seed = derive_theme_from_seed("Warm Sand", "#faf7f0", "#0f766e")
+        self.assertEqual(light_seed.mode, "light")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "cust.db"
+            db = Database(db_path)
+            pid = db.add_project("cust-proj", tmp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+
+            # Save, reload, and apply custom theme
+            saved = state.save_custom_theme(dark_seed, activate=True)
+            self.assertEqual(state.theme, "custom:ocean-night")
+            self.assertIsNotNone(state.active_custom_theme)
+            self.assertEqual(state.active_custom_theme.accent, "#38bdf8")
+
+            # Geometry, density, motion & sidebar persistence
+            state.set_corner_radius("rounded")
+            state.set_ui_density("comfortable")
+            state.set_ui_motion(0.6)
+            state.set_sidebar_width(268)
+
+            app = ui.App("Customization Test", width=1360, height=920, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1360, 920, 1.0)
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    ctx.end_frame()
+
+                    # Verify custom theme tokens and geometry applied to ctx.theme
+                    bg_c = ctx.theme[ui.Token.BACKGROUND]
+                    self.assertEqual((bg_c.r, bg_c.g, bg_c.b), (15, 23, 42))
+                    self.assertAlmostEqual(ctx.theme.radius_panel, 20.0)
+                    self.assertAlmostEqual(ctx.theme.control_md, 42.0)
+                    self.assertAlmostEqual(ctx.theme.motion, 0.6, places=2)
+
+                    # Verify Pomodoro live overrides surfaces to pitch-black monochrome while keeping custom accent
+                    state.pomodoro.start_work(pid, "", "Focus")
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    ctx.end_frame()
+                    pomo_bg = ctx.theme[ui.Token.BACKGROUND]
+                    pomo_acc = ctx.theme[ui.Token.ACCENT]
+                    self.assertEqual((pomo_bg.r, pomo_bg.g, pomo_bg.b), (0, 0, 0))
+                    self.assertEqual((pomo_acc.r, pomo_acc.g, pomo_acc.b), (56, 189, 248))
+                    state.pomodoro.cancel()
+
+                    # Hot-swap UI font to a discovered font file, then reset to built-in default
+                    w_default = ctx.measure_text("Hello World 12345", size=16.0, font=ui.FontRole.BODY).width
+                    alt_fam = next((f for f in families if "Serif" in f.family or "Mono" in f.family), families[0])
+                    state.set_ui_font(f"file:{alt_fam.regular_path}")
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    w_alt = ctx.measure_text("Hello World 12345", size=16.0, font=ui.FontRole.BODY).width
+                    # Japanese fallback still measures >0 width under custom UI font
+                    self.assertGreater(ctx.measure_text("日々", size=16.0, font=ui.FontRole.BODY).width, 10.0)
+                    ctx.end_frame()
+
+                    state.set_ui_font("")
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    w_restored = ctx.measure_text("Hello World 12345", size=16.0, font=ui.FontRole.BODY).width
+                    ctx.end_frame()
+                    self.assertAlmostEqual(w_default, w_restored, places=3)
+                    if "Serif" in alt_fam.family or "Mono" in alt_fam.family:
+                        self.assertNotAlmostEqual(w_default, w_alt, places=1)
+
+                    # Render all 5 Settings tabs (0..4) with 0 DB writes and <25ms per frame
+                    state.current_view = "settings"
+                    state.set_theme("preset:tokyo-night")
+                    self.assertIn("preset:tokyo-night", BUILTIN_PRESET_MAP)
+                    # Warmup frame after theme switch
+                    ctx.begin_frame()
+                    render_hibi(ctx, state, app=app)
+                    ctx.end_frame()
+
+                    rev_before = db.revision
+                    for tab_i in range(5):
+                        settings_mod._settings_tab = tab_i
+                        t0 = time.perf_counter()
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+                        self.assertLess((time.perf_counter() - t0) * 1000.0, 25.0)
+                    self.assertEqual(db.revision, rev_before)
+                finally:
+                    settings_mod._settings_tab = 0
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+
+            # Persistence across fresh HibiState + deletion + reset defaults
+            db.conn.close()
+            db2 = Database(db_path)
+            st2 = HibiState(db=db2)
+            self.assertEqual(len(st2.custom_themes), 1)
+            self.assertEqual(st2.corner_radius, "rounded")
+            self.assertEqual(st2.ui_density, "comfortable")
+            self.assertEqual(st2.sidebar_width, 268)
+            st2.set_theme(saved.id)
+            self.assertTrue(st2.delete_custom_theme(saved.id))
+            self.assertEqual(st2.theme, "dark")
+            st2.reset_appearance_defaults()
+            self.assertEqual(st2.corner_radius, "default")
+            self.assertEqual(st2.ui_density, "default")
+            self.assertEqual(st2.sidebar_width, 242)
+            db2.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

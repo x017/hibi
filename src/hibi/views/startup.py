@@ -60,7 +60,7 @@ def draw_startup(state: HibiState) -> None:
                 if new_lang_idx != lang_idx:
                     state.set_language("fa" if new_lang_idx == 1 else "en")
 
-                is_dark = state.theme != "light"
+                is_dark = not state.is_light_effective
                 with ui.id_scope("startup_theme_btn"):
                     if ui.icon_button(ui.Icon.SUN if is_dark else ui.Icon.MOON):
                         state.set_theme("light" if is_dark else "dark")

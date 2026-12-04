@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 import weakref
-from typing import Any
+from typing import Any, Optional
 
 import nexa as ui
 from nexa import fonts
@@ -340,10 +340,12 @@ def tr(lang_or_state: Any, key: str, default: str = "") -> str:
 
 
 class LocaleFontManager:
-    """Initializes RTL fallback fonts once per UI instance and caches font/shaping discovery once per process."""
+    """Initializes JP/RTL fallback fonts, caches font discovery, and hot-swaps UI/Mono system fonts."""
 
     def __init__(self) -> None:
         self._applied_lang: "weakref.WeakKeyDictionary[ui.UI, str]" = weakref.WeakKeyDictionary()
+        self._applied_fonts: "weakref.WeakKeyDictionary[ui.UI, tuple[str, str]]" = weakref.WeakKeyDictionary()
+        self._ctx_meta: "weakref.WeakKeyDictionary[ui.UI, dict[str, Any]]" = weakref.WeakKeyDictionary()
         self._rtl_font_checked: bool = False
         self._rtl_font_path: Any = None
         self._shaping_supported: bool = False
@@ -373,31 +375,97 @@ class LocaleFontManager:
         self._ensure_font_info()
         return self._shaping_supported
 
-    def sync(self, ctx: ui.UI, language: str) -> None:
+    def _load_cached_font(self, ctx: ui.UI, meta: dict[str, Any], path_str: str) -> Optional[int]:
+        cache: dict[str, int] = meta["loaded_paths"]
+        if path_str in cache:
+            return cache[path_str]
+        try:
+            fid = ctx.font_load_file(path_str)
+            if fid < 0:
+                return None
+            for fb_fid in meta["fallbacks"]:
+                ctx.font_add_fallback(fid, fb_fid)
+            cache[path_str] = fid
+            return fid
+        except Exception:
+            return None
+
+    def sync(self, ctx: ui.UI, language: str, *, ui_font: str = "", mono_font: str = "") -> None:
         if not ctx.raw_handle:
             return
         self._ensure_font_info()
-        if ctx not in self._applied_lang:
+        meta = self._ctx_meta.get(ctx)
+        if meta is None:
+            fallbacks: list[int] = []
+            defaults = (16, 17, 18, 19)
             # Bundled static TrueType font, OFL licensed. Covers kana, kanji,
             # and the 日々 wordmark without relying on fontconfig or downloads.
             jp = self.jp_font_path
             if jp.is_file():
                 try:
                     fid = ctx.font_load_file(jp)
+                    if fid >= 5:
+                        defaults = (fid - 5, fid - 4, fid - 3, fid - 2)
                     if fid >= 0:
                         self._jp_font_loaded = True
-                        for base_fid in (0, 1, 2, 3):
-                            ctx.font_add_fallback(base_fid, fid)
+                        fallbacks.append(fid)
                 except Exception:
                     pass
             if self._rtl_font_path is not None:
                 try:
                     fid = ctx.font_load_file(self._rtl_font_path)
-                    # Attach RTL glyph shaping fallback to BODY (0), MEDIUM (1), DISPLAY (2), and MONO (3)
-                    for base_fid in (0, 1, 2, 3):
-                        ctx.font_add_fallback(base_fid, fid)
+                    if fid >= 5 and not fallbacks:
+                        defaults = (fid - 5, fid - 4, fid - 3, fid - 2)
+                    if fid >= 0:
+                        fallbacks.append(fid)
                 except Exception:
                     pass
+            for fb_fid in fallbacks:
+                for base_fid in {0, 1, 2, 3, *defaults}:
+                    try:
+                        ctx.font_add_fallback(base_fid, fb_fid)
+                    except Exception:
+                        pass
+            meta = {
+                "defaults": defaults,
+                "fallbacks": fallbacks,
+                "loaded_paths": {},
+            }
+            self._ctx_meta[ctx] = meta
+
+        font_key = ((ui_font or "").strip(), (mono_font or "").strip())
+        if self._applied_fonts.get(ctx) != font_key:
+            self._applied_fonts[ctx] = font_key
+            from .customization import resolve_font_spec
+
+            def_body, def_med, def_disp, def_mono = meta["defaults"]
+            ui_spec, mono_spec = font_key
+
+            ui_resolved = resolve_font_spec(ui_spec) if ui_spec else None
+            if ui_resolved is not None:
+                reg_p, bold_p = ui_resolved
+                reg_fid = self._load_cached_font(ctx, meta, reg_p)
+                bold_fid = self._load_cached_font(ctx, meta, bold_p) if bold_p != reg_p else reg_fid
+                if reg_fid is not None:
+                    b_fid = bold_fid if bold_fid is not None else reg_fid
+                    ctx.font_set_role(ui.FontRole.BODY, reg_fid)
+                    ctx.font_set_role(ui.FontRole.MEDIUM, b_fid)
+                    ctx.font_set_role(ui.FontRole.DISPLAY, b_fid)
+                else:
+                    ctx.font_set_role(ui.FontRole.BODY, def_body)
+                    ctx.font_set_role(ui.FontRole.MEDIUM, def_med)
+                    ctx.font_set_role(ui.FontRole.DISPLAY, def_disp)
+            else:
+                ctx.font_set_role(ui.FontRole.BODY, def_body)
+                ctx.font_set_role(ui.FontRole.MEDIUM, def_med)
+                ctx.font_set_role(ui.FontRole.DISPLAY, def_disp)
+
+            mono_resolved = resolve_font_spec(mono_spec) if mono_spec else None
+            if mono_resolved is not None:
+                m_fid = self._load_cached_font(ctx, meta, mono_resolved[0])
+                ctx.font_set_role(ui.FontRole.MONO, m_fid if m_fid is not None else def_mono)
+            else:
+                ctx.font_set_role(ui.FontRole.MONO, def_mono)
 
         lang_code = "fa" if language == "fa" else "en"
         if self._applied_lang.get(ctx) != lang_code:
