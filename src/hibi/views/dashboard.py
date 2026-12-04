@@ -224,7 +224,7 @@ def draw_dashboard(state: HibiState) -> None:
 
                     pending_tasks = [t for t in tasks if not t["completed"]]
                     task_options = [tr(state, "project_work")] + [
-                        f"{'★ ' if t['is_milestone'] else ''}{t['title'][:40]}" for t in pending_tasks
+                        f"{'⚑ ' if t['is_milestone'] else ''}{t['title'][:40]}" for t in pending_tasks
                     ]
                     if _work_target_task_idx >= len(task_options):
                         _work_target_task_idx = 0
@@ -334,7 +334,7 @@ def draw_dashboard(state: HibiState) -> None:
                     "kpi_tasks_done",
                     tr(state, "tasks_done"),
                     f"{done_tasks}/{len(tasks)}",
-                    f"{done_milestones}/{len(milestones)} ★" if milestones else "0 ★",
+                    f"{done_milestones}/{len(milestones)} ⚑" if milestones else "0 ⚑",
                     ui.Tone.SUCCESS if (tasks and done_tasks == len(tasks)) else ui.Tone.INFO,
                     ui.Icon.CHECK,
                     task_ratio,
@@ -493,7 +493,7 @@ def draw_dashboard(state: HibiState) -> None:
                                 ui.muted(f"• [{c.sha}] {c.subject[:34]}")
 
                             for t in due_on_day[:3]:
-                                mark = "★" if t["is_milestone"] else ("✓" if t["completed"] else "○")
+                                mark = "⚑" if t["is_milestone"] else ("✓" if t["completed"] else "○")
                                 ui.muted(f"{mark} {t['title'][:34]} ({t['progress']}%)")
 
                             ui.spacer()
@@ -536,7 +536,7 @@ def draw_dashboard(state: HibiState) -> None:
                                     dp = date.fromisoformat(t["due_date"][:10])
                                     month_events.append(
                                         ui.MonthEvent(
-                                            f"{'★ ' if t['is_milestone'] else ''}{t['title'][:22]}",
+                                            f"{'⚑ ' if t['is_milestone'] else ''}{t['title'][:22]}",
                                             _py_to_ui_date(dp),
                                             tone=ui.Tone.WARNING if t["is_milestone"] else ui.Tone.INFO,
                                         )

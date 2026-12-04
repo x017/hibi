@@ -325,7 +325,7 @@ def _draw_sidebar(state: HibiState) -> None:
         direction=state.direction,
     ):
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, pad_y=6, pad_x=4):
-            ui.icon(ui.Icon.SPARKLES, size=20, color=ui.Color.ACCENT)
+            ui.icon(ui.Icon.LAYERS, size=20, color=ui.Color.ACCENT)
             with ui.column(gap=2, width=ui.GROW()):
                 ui.heading((proj["name"] if proj else "Hibi")[:22], level=3)
                 ui.muted(tr(state, "app_title"))

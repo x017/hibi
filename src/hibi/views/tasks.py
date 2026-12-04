@@ -275,7 +275,7 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
             placeholder="Search tasks, markdown, or milestones...",
             width=280,
         )
-        ms_seg_label = tr(state, "milestones_only") if state.is_rtl else f"★ {tr(state, 'milestones_only')}"
+        ms_seg_label = tr(state, "milestones_only") if state.is_rtl else f"⚑ {tr(state, 'milestones_only')}"
         _filter_idx = ui.segmented(
             "todo_filter_seg",
             [tr(state, "all"), tr(state, "pending"), tr(state, "completed"), ms_seg_label],
@@ -350,7 +350,7 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                         with ui.row(gap=8, align=ui.Align.CENTER, wrap=True):
                                             if t["is_milestone"]:
                                                 ms_lbl = t.get("milestone_label") or tr(state, "milestone")
-                                                ui.badge(f"★ {ms_lbl}", tone=ui.Tone.WARNING)
+                                                ui.badge(f"⚑ {ms_lbl}", tone=ui.Tone.WARNING)
                                             if done:
                                                 ui.muted(t["title"])
                                             else:
@@ -703,7 +703,7 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
             width=280,
         )
         with ui.id_scope("kb_ms_filter_chip"):
-            kb_ms_lbl = tr(state, "milestones_only") if state.is_rtl else f"★ {tr(state, 'milestones_only')}"
+            kb_ms_lbl = tr(state, "milestones_only") if state.is_rtl else f"⚑ {tr(state, 'milestones_only')}"
             _kb_milestones_only = ui.chip(kb_ms_lbl, _kb_milestones_only)
 
         _filter_tag_selected = ui.multi_select(
@@ -792,7 +792,7 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
                         with ui.row(width=ui.FILL, gap=6, align=ui.Align.CENTER, wrap=True):
                             if t["is_milestone"]:
                                 ui.badge(
-                                    f"★ {t['milestone_label'] or tr(state, 'milestone')}",
+                                    f"⚑ {t['milestone_label'] or tr(state, 'milestone')}",
                                     tone=ui.Tone.WARNING,
                                 )
                             ui.badge(
@@ -937,7 +937,7 @@ def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
         )
         gantt_items.append(
             ui.GanttTask(
-                name=f"{'★ ' if t['is_milestone'] else ''}{t['title']}",
+                name=f"{'⚑ ' if t['is_milestone'] else ''}{t['title']}",
                 start=start_idx,
                 end=end_idx,
                 owner=t["category"] or "General",
@@ -994,7 +994,7 @@ def _draw_task_calendar_tab(state: HibiState, tasks: list[dict]) -> None:
         )
         events.append(
             ui.MonthEvent(
-                f"{'★ ' if t['is_milestone'] else ''}{t['title']} ({t['progress']}%)",
+                f"{'⚑ ' if t['is_milestone'] else ''}{t['title']} ({t['progress']}%)",
                 ui.Date(dp.year, dp.month, dp.day),
                 tone=tone,
             )

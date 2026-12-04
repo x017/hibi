@@ -317,7 +317,7 @@ def draw_notes(state: HibiState) -> None:
                                 for pn in pinned_notes:
                                     is_sel = pn["id"] == _loaded_note_id
                                     with ui.id_scope(f"pin_nav_{pn['id']}"):
-                                        if ui.nav_item(pn["title"], icon=ui.Icon.STAR, selected=is_sel) and not is_sel:
+                                        if ui.nav_item(pn["title"], icon=ui.Icon.PIN, selected=is_sel) and not is_sel:
                                             if _dirty and _loaded_note_id:
                                                 _flush_save(state)
                                             _load_note_into_buffer(pn)

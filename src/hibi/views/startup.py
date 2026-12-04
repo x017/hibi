@@ -156,7 +156,7 @@ def draw_startup(state: HibiState) -> None:
                     with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
                         ui.muted(f"Detected repository in current folder: {cwd_repo}")
                         ui.spacer()
-                        if ui.button("Quick Add Current Repo", icon=ui.Icon.SPARKLES, variant=ui.ButtonVariant.OUTLINE):
+                        if ui.button("Quick Add Current Repo", icon=ui.Icon.GIT_BRANCH, variant=ui.ButtonVariant.OUTLINE):
                             st = inspect_repo(str(cwd_repo))
                             gh = st.remote_url.removesuffix(".git") if st.remote_url else ""
                             pid = state.db.add_project(cwd_repo.name, str(cwd_repo), gh)
