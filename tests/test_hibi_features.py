@@ -616,11 +616,13 @@ class HibiUpgradeTests(unittest.TestCase):
 
             # Every main view renders headless with the personal workspace active
             for view_name in ("dashboard", "pomodoro", "tasks", "git", "notes", "settings"):
+                fresh_state.current_view = view_name
                 app2 = ui.App(f"Personal {view_name}", width=1400, height=880, theme=ui.ThemeMode.DARK, headless=True)
                 try:
                     app2.run(lambda ctx: render_hibi(ctx, fresh_state, app=app2), max_frames=2)
                 finally:
                     app2.close()
+            fresh_state.current_view = "dashboard"
             db.conn.close()
 
 

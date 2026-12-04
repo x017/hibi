@@ -198,14 +198,14 @@ def draw_git_view(state: HibiState) -> None:
             with ui.card(width=ui.FILL, pad=28, gap=12):
                 if repo_path:
                     ui.alert(
-                        f"'{repo_path}' is not initialized as a Git repository yet.",
-                        title="No Git Repository Detected",
+                        "No Git Repository Detected",
+                        description=f"'{repo_path}' is not initialized as a Git repository yet.",
                         tone=ui.Tone.WARNING,
                     )
                 else:
                     ui.alert(
-                        "This workspace has no Git repository attached — it is your personal space for tasks, notes & focus.",
-                        title="Personal Workspace",
+                        "Personal Workspace",
+                        description="This workspace has no Git repository attached — it is your personal space for tasks, notes & focus.",
                         tone=ui.Tone.INFO,
                     )
             return
