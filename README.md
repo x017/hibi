@@ -1,388 +1,175 @@
-# Hibi — 日々
+# Hibi (日々)
 
-**Personal Productivity Dashboard**
+Hibi is a local-first desktop workspace for managing tasks, milestones, Markdown notes, focus sessions, and Git repositories in one native window. Everything lives in a single SQLite database on disk with no account, cloud sync service, or background telemetry.
 
-*A personal space to organize your days, manage your work, and track your progress.*
+You can attach Hibi to local Git repositories to track commits alongside tasks and work hours, or use the built-in **Personal** workspace without Git.
 
----
+![Dashboard](docs/screenshots/dashboard.png)
 
-## 1. Overview
+## Install
 
-Hibi is a modular personal productivity application that brings everyday utilities into one unified workspace.
+Requires Python 3.10+ and `git` on `PATH` if you use Git repositories.
 
-It combines task management, knowledge organization, time tracking, and goal setting in a clean, minimal interface.
+### System-Wide or Per-User Install (`install.sh`)
 
-Rather than relying on multiple applications for everyday productivity, Hibi provides a centralized environment where users can organize their work, document their thoughts, manage their time, and monitor their progress.
+`install.sh` copies Hibi into an isolated virtualenv (`/usr/local/lib/hibi` or `~/.local/lib/hibi`), installs the `hibi` executable onto `PATH`, and registers desktop integration (`.desktop` launcher + quick-capture dock actions + SVG icon on Linux; `Hibi.app` bundle on macOS) without modifying your OS Python packages:
 
-### Product Identity
+```bash
+git clone https://github.com/x017/hibi.git
+cd hibi
 
-| Attribute | Description |
-|---|---|
-| Name | Hibi |
-| Japanese | 日々 |
-| Category | Personal Productivity |
-| Product Type | Desktop Productivity Application |
-| Philosophy | Every day, organized. |
-| Primary Focus | Simplicity, functionality, and productivity |
+# System-wide (/usr/local/bin/hibi + desktop entry; prompts via sudo if needed)
+./install.sh
 
----
+# Or per-user (~/.local/bin/hibi + ~/.local/share/applications/hibi.desktop, no sudo)
+./install.sh --user
 
-## 2. Core Features
+# Include optional system tray & hotkey packages (pystray, Pillow, pynput)
+./install.sh --with-tray
 
-### 2.1 Todo List
-
-A straightforward task management utility for organizing everyday responsibilities.
-
-**Features:**
-- Create, edit, and delete tasks.
-- Mark tasks as completed.
-- Task priorities.
-- Due dates and deadlines.
-- Categories and tags.
-- Task descriptions.
-- Search and filtering.
-- Completed task history.
-
-### 2.2 Kanban Board
-
-A visual task management system for organizing projects and workflows.
-
-**Features:**
-- Create multiple boards.
-- Customizable columns.
-- Create, edit, and delete cards.
-- Drag-and-drop task management.
-- Task descriptions and metadata.
-- Priority indicators.
-- Due dates.
-- Categories and labels.
-- Move tasks between columns.
-
-**Default columns:**
-- Backlog
-- Todo
-- In Progress
-- Review
-- Done
-
-### 2.3 Markdown Editor & Reader
-
-A dedicated environment for writing, reading, and organizing Markdown documents.
-
-**Features:**
-- Markdown editor.
-- Live preview.
-- Split-view editing.
-- Syntax highlighting.
-- Markdown formatting support.
-- Headings, lists, tables, links, and code blocks.
-- Document management.
-- Folder organization.
-- Document search.
-- Distraction-free reading mode.
-
-**Supported document format:** `.md`
-
-### 2.4 Pomodoro Timer
-
-A focus timer designed to encourage consistent work sessions and structured breaks.
-
-**Features:**
-- Configurable focus duration.
-- Configurable short breaks.
-- Configurable long breaks.
-- Start, pause, and reset controls.
-- Automatic session transitions.
-- Completed session tracking.
-- Daily focus statistics.
-- Session history.
-- Productivity heatmap.
-
-**Default configuration:**
-
-| Session | Duration |
-|---|---:|
-| Focus | 25 minutes |
-| Short Break | 5 minutes |
-| Long Break | 15 minutes |
-| Long Break Interval | Every 4 sessions |
-
-All durations should be configurable.
-
-### 2.5 Productivity Heatmap
-
-A visual representation of historical productivity and focus activity.
-
-**Features:**
-- Daily focus activity.
-- Completed Pomodoro sessions.
-- Weekly and monthly statistics.
-- Yearly activity overview.
-- Intensity-based visualization.
-- Historical session data.
-
-The heatmap should provide a quick overview of consistency over time.
-
-### 2.6 Goal Management
-
-A dedicated utility for defining personal objectives and tracking progress.
-
-**Features:**
-- Create, edit, and delete goals.
-- Goal descriptions.
-- Goal categories.
-- Target dates.
-- Progress tracking.
-- Milestones.
-- Completion status.
-- Goal history.
-
-Goals should support both short-term and long-term objectives.
-
----
-
-## 3. Dashboard
-
-The dashboard is the central entry point of Hibi.
-
-It should provide an overview of the user's productivity without requiring navigation between individual utilities.
-
-### Dashboard Components
-
-- Daily overview.
-- Task completion statistics.
-- Pending tasks.
-- Upcoming deadlines.
-- Active goals.
-- Goal progress.
-- Pomodoro timer.
-- Daily focus duration.
-- Recent documents.
-- Productivity heatmap.
-
-### Dashboard Principles
-
-- Widgets should be modular.
-- Important information should be immediately accessible.
-- Avoid unnecessary information density.
-- Keep interactions consistent.
-- Prioritize frequently used utilities.
-
----
-
-## 4. Application Navigation
-
-Suggested primary navigation:
-
-```text
-Hibi
-│
-├── Dashboard
-│
-├── Tasks
-│   ├── Todo List
-│   └── Kanban Board
-│
-├── Notes
-│   ├── Documents
-│   ├── Editor
-│   └── Reader
-│
-├── Focus
-│   ├── Pomodoro Timer
-│   ├── Session History
-│   └── Productivity Heatmap
-│
-├── Goals
-│   ├── All Goals
-│   └── Completed Goals
-│
-└── Settings
-    ├── General
-    ├── Appearance
-    ├── Notifications
-    └── Data Management
+# Uninstall binaries and desktop entry (leaves ~/.local/share/hibi/hibi.db intact)
+./install.sh --uninstall
 ```
 
----
+### Run from Source (`uv` or `venv`)
 
-## 5. Design Philosophy
+```bash
+# With uv
+uv sync
+uv run hibi
 
-Hibi should have a minimal, refined, and functional interface.
+# Or with pip / venv
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/hibi
+```
 
-### Visual Direction
+Optional extras for OS quick-capture and tray integration:
 
-- Minimalist interface.
-- Clean typography.
-- Consistent spacing.
-- Subtle borders and separators.
-- Restrained use of colors.
-- Clear visual hierarchy.
-- Smooth but subtle animations.
-- Functional interactions without unnecessary decoration.
+- `hibi capture` uses `tkinter` (on Debian/Ubuntu: `sudo apt install python3-tk`).
+- `hibi tray` uses `pystray`, `Pillow`, and `pynput` (`pip install pystray Pillow pynput`).
+- GitHub PR/CI status in Daily Workspace shells out to [`gh`](https://cli.github.com/) using your existing `gh auth` session; Hibi never reads or stores API tokens.
 
-### UX Principles
+## What's Inside
 
-1. **Simplicity:** Every feature should be understandable without documentation.
-2. **Consistency:** Components should behave consistently throughout the application.
-3. **Accessibility:** Keyboard navigation and accessible contrast should be supported.
-4. **Efficiency:** Common actions should require minimal interaction.
-5. **Customization:** Users should be able to configure their workspace.
-6. **Focus:** The interface should avoid unnecessary distractions.
+### Work & Milestones
 
----
+Tasks and milestones share one data model and four views: **Todo & Milestones**, **Kanban Board**, **Gantt Timeline**, and **Calendar**.
 
-## 6. Technical and Architectural Principles
+- Any item can be toggled between a regular **Todo** and a **Milestone** (`⚑` with custom version/release label).
+- If a task description contains GitHub-flavored Markdown checkboxes (`- [ ]` / `- [x]`), its completion percentage is calculated directly from checked steps; otherwise you can set progress manually.
+- Tasks support Pomodoro estimates, daily/weekly repeat schedules (spawning the next occurrence once upon completion), multi-tag filters, start/due dates, and logged work time.
 
-The implementation technology is intentionally left open.
+![Work & Milestones](docs/screenshots/tasks.png)
 
-The architecture should follow these principles regardless of the selected stack.
+### Pomodoro & Blackhole Focus
 
-### Modularity
+Inspired by [Pomodorus](https://github.com/yazdanctx/pomodorus): while a focus session is active, the interface shifts to a high-contrast monochrome stage so only active timer signals stand out.
 
-Each utility should be independently maintainable.
+- **Pomodoro**: configurable work, short chill, and long chill intervals. Nominal work time is credited as soon as a session finishes; letting the completion bell ring deducts the overtime from your break rather than silently starting the next timer.
+- **Blackhole (`∞`)**: open-ended stopwatch for deep work when fixed intervals get in the way. Counts up until you click **Stop & Credit Focus** (or **Discard**).
+- **Focus Profile**: 7-day, 30-day, and 90-day focus curves with per-day session breakdowns.
 
-The Todo List, Kanban Board, Markdown Editor, Pomodoro Timer, and Goal Manager should not be tightly coupled.
+![Pomodoro Blackhole Focus](docs/screenshots/pomodoro.png)
 
-### Shared Data Layer
+### Git Workbench
 
-Utilities should share relevant information where appropriate.
+Direct working-tree operations for attached repositories without leaving the project workspace:
 
-Examples:
+- Stage, unstage, or discard individual files, inspect side-by-side or inline diffs, manage branches and stashes, and view file blame.
+- Link commits to tasks from the Commit Composer (appends `[task:<id>]` to the commit subject so commits appear on the linked task).
+- Fetch, pull, and push using your system `git` configuration (`GIT_TERMINAL_PROMPT=0` so background calls never hang on credential prompts).
 
-- Tasks can be associated with goals.
-- Kanban cards can share task information.
-- Pomodoro sessions can contribute to productivity statistics.
-- Markdown documents can be associated with projects or goals.
-- Dashboard widgets should consume data from their respective utilities.
+![Git Workbench](docs/screenshots/git-workbench.png)
 
-### Data Persistence
+### Notes Studio & Knowledge Graph
 
-- Persist user data locally.
-- Avoid unnecessary network dependencies.
-- Protect against accidental data loss.
-- Support data export and backup.
-- Keep the data model extensible.
+- Folder-organized Markdown notes with Editor, Split, and Reader modes plus `.md` import/export.
+- `[[Wiki Links]]` (`[[Note Title]]`, `[[Note Title#Heading]]`, `[[Note Title|Alias]]`) outside code blocks automatically build forward links, backlinks, and an interactive **Knowledge Graph** (`Node Canvas`, `Flow Graph`, and `Link Flow & Map`).
+- Recursive Obsidian / Markdown folder import copies `.md` files into SQLite once while preserving folder paths; external vault files are never modified.
+- Note checklists (`- [ ]`) can be promoted into tracked project tasks idempotently, and completing the task checks off the corresponding line in the note.
 
-### Performance
+![Daily Workspace & Knowledge Graph](docs/screenshots/knowledge-graph.png)
 
-- Fast application startup.
-- Low memory consumption.
-- Responsive interactions.
-- Efficient data loading.
-- Avoid unnecessary background processes.
+### Typography, Themes & Persian RTL
 
----
+- **Themes**: Nexa Dark, Nexa Light, OS Auto, 8 built-in developer presets (Tokyo Night, Catppuccin Mocha, Nord Frost, Rosé Pine, Gruvbox Dark, Dracula, Solarized Light, Paper & Ink), and a full token-level Theme Creator with hex import/export.
+- **Fonts**: independent selectors for **UI Font**, **Persian / RTL Font** (auto-detected via SFNT `OS/2` Arabic Unicode range bits), and **Code / Monospace Font**, plus `.ttf` / `.otf` file loading and `0.85x`–`1.50x` UI font scaling. Bundled `NotoSansJP` covers Japanese kana/kanji out of the box.
+- **Bilingual LTR / RTL**: full English (LTR) and Persian / فارسی (RTL) layout switching, connected Arabic/Persian shaping in text inputs, and Persian numerals in timers.
 
-## 7. Development Roadmap
+![Settings & Theme Customization](docs/screenshots/customization.png)
 
-Development should proceed incrementally, prioritizing functional completeness over feature quantity.
+## Quick-Add Task Syntax
 
-### Phase 1 — Foundation
+Used by `hibi add`, `hibi capture`, Kanban column quick-add, and the task composer:
 
-- [ ] Application structure.
-- [ ] Main navigation.
-- [ ] Dashboard layout.
-- [ ] Settings.
-- [ ] Shared UI components.
-- [ ] Local data persistence.
+| Token | Meaning | Examples |
+|---|---|---|
+| `#tag` | Attach tag (created if new) | `#backend`, `#ui/fonts`, `#v0.4` |
+| `!priority` | Set priority (`medium` by default) | `!low`, `!medium`, `!high`, `!urgent` |
+| `today` / `tomorrow` | Set due date relative to today | `Fix migration tomorrow` |
+| `next <weekday>` | Next occurrence of weekday | `Prepare release notes next friday` |
+| `YYYY-MM-DD` | Explicit ISO due date | `Cut rc1 2026-12-15` |
 
-### Phase 2 — Task Management
+Example:
 
-- [ ] Todo List.
-- [ ] Task priorities.
-- [ ] Due dates.
-- [ ] Categories and tags.
-- [ ] Kanban Board.
-- [ ] Drag-and-drop functionality.
+```bash
+hibi --project hibi add "Verify WAL checkpoint before backup tomorrow !high #storage #test"
+```
 
-### Phase 3 — Knowledge Management
+## CLI Reference
 
-- [ ] Markdown Editor.
-- [ ] Live Preview.
-- [ ] Split View.
-- [ ] Markdown Reader.
-- [ ] Document management.
-- [ ] Folder organization.
-- [ ] Search.
+Running `hibi` (or `python -m hibi`) with no arguments opens the GUI. All subcommands run headlessly without creating a window and default to the `Personal` workspace unless `--project <name-or-id>` is given.
 
-### Phase 4 — Time Management
+```bash
+hibi projects                           # List project IDs and names
+hibi add "Write parser tests !high #qa" # Add a task using quick-add syntax
+hibi --project hibi add "Ship v0.4"     # Add a task to a specific project
 
-- [ ] Pomodoro Timer.
-- [ ] Configurable intervals.
-- [ ] Session tracking.
-- [ ] Session history.
-- [ ] Productivity Heatmap.
-- [ ] Focus statistics.
+hibi start [task_id]                    # Start a persistent CLI timer (survives shell exit)
+hibi status                             # Print elapsed time on the running CLI timer
+hibi stop                               # Stop CLI timer and log work (splits across midnight)
 
-### Phase 5 — Goal Management
+hibi journal [--date YYYY-MM-DD]        # Generate or update daily review note
+hibi digest  [--date YYYY-MM-DD]        # Generate or update 7-day digest note
+hibi import /path/to/obsidian-vault     # Recursively import .md files into active project
 
-- [ ] Goal List.
-- [ ] Goal categories.
-- [ ] Progress tracking.
-- [ ] Milestones.
-- [ ] Goal completion history.
-- [ ] Task and goal relationships.
+hibi backup ~/backups/hibi.sqlite3      # Consistent online SQLite backup (0600 permissions)
+hibi restore ~/backups/hibi.sqlite3 --yes  # Replace DB (close Hibi first; keeps .before-restore)
+hibi sync ~/private-hibi-sync push      # Write snapshot + commit + push to a private Git repo
+hibi sync ~/private-hibi-sync pull      # Fast-forward pull snapshot into ~/private-hibi-sync
 
-### Phase 6 — Refinement
+hibi capture                            # Open standalone Tk quick-capture popup
+hibi tray                               # Run system tray icon (Ctrl+Alt+H hotkey on X11/macOS/Win)
+```
 
-- [ ] Dashboard customization.
-- [ ] Keyboard shortcuts.
-- [ ] Notifications.
-- [ ] Data export.
-- [ ] Backup and restore.
-- [ ] Performance optimization.
-- [ ] Accessibility improvements.
+> **Wayland note:** Wayland compositors block global X11-style key listeners by design. Bind a desktop shortcut directly to `hibi capture` in your compositor settings instead of relying on `hibi tray`'s global hotkey.
 
----
+## Keyboard Shortcuts
 
-## 8. Future Possibilities
+| Shortcut | Action |
+|---|---|
+| `Ctrl+K` / `Cmd+K` | Open Command Palette |
+| `Ctrl+1` | Dashboard |
+| `Ctrl+2` | Work & Milestones |
+| `Ctrl+3` | Git Workbench |
+| `Ctrl+4` | Notes Studio |
+| `Ctrl+5` | Settings |
+| `Ctrl+6` or `Ctrl+P` | Pomodoro & Blackhole Timer |
+| `Ctrl+7` | Daily Workspace & Knowledge Graph |
+| `Ctrl+S` / `Cmd+S` | Save current Markdown note |
+| `F11` | Toggle fullscreen |
 
-These features are outside the initial development scope but may be considered later.
+## Data Storage & Backups
 
-- [ ] Calendar integration.
-- [ ] Habit tracker.
-- [ ] Daily journal.
-- [ ] Weekly and monthly reviews.
-- [ ] Statistics and productivity reports.
-- [ ] Global search.
-- [ ] Quick capture utility.
-- [ ] Recurring tasks.
-- [ ] Cross-device synchronization.
-- [ ] Custom dashboard widgets.
-- [ ] Time tracking beyond Pomodoro.
-- [ ] Personal knowledge graph.
+- **Database path**: `~/.local/share/hibi/hibi.db` by default. Set `HIBI_DATA_DIR=/custom/dir` to relocate the database and automatic backups (useful for isolated profiles or testing).
+- **Automatic backups**: Hibi writes rolling SQLite online backups under `$HIBI_DATA_DIR/backups/` (keeping the 14 most recent daily snapshots).
+- **Single-writer Git sync**: `hibi sync <repo> push|pull` exchanges whole SQLite snapshots through a separate private Git repository you control. Pulling downloads `hibi.sqlite3` into that sync folder without overwriting a live open database; apply it explicitly with `hibi restore <path> --yes` after closing Hibi.
 
----
+## Development & Tests
 
-## 9. Non-Goals
+```bash
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+```
 
-Hibi is not intended to become:
-
-- An enterprise project management platform.
-- A collaborative workspace.
-- A social productivity network.
-- A complex business management application.
-- An AI-dependent productivity tool.
-
-The initial focus is a reliable, personal, single-user productivity environment.
-
----
-
-## 10. Product Philosophy
-
-Hibi is built around a simple idea:
-
-**Your everyday life deserves an organized space.**
-
-It should provide the tools necessary to manage responsibilities, organize knowledge, dedicate time to meaningful work, and track personal progress.
-
-The objective is not to maximize the number of features.
-
-The objective is to make everyday productivity simpler, more consistent, and more intentional.
-
----
-
-**Hibi — 日々**
-
-*Every day, organized.*
+The test suite covers the SQLite layer, quick-add parser, recurring tasks, habits, wiki-link graph & Obsidian import, Pomodoro/Blackhole state machine, headless UI rendering across English and Persian RTL, font/theme customization, and snapshot backup/restore.
