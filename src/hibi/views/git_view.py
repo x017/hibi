@@ -38,7 +38,6 @@ from ..git_info import (
     git_unstage_file,
 )
 from ..i18n import rtl_input, rtl_textarea, tr
-from ..platform import is_android
 from ..state import HibiState
 
 # --- View State ---
@@ -189,7 +188,7 @@ def draw_git_view(state: HibiState) -> None:
                 if ui.button("Push", icon=ui.Icon.UPLOAD, variant=ui.ButtonVariant.SECONDARY):
                     ok, msg = git_push(repo_path)
                     _run_and_refresh(state, ok, msg)
-            if gh_url and not is_android():
+            if gh_url:
                 if ui.button("Remote", icon=ui.Icon.EXTERNAL_LINK, variant=ui.ButtonVariant.GHOST):
                     ui.open_url(gh_url)
             if ui.button("Refresh", icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.GHOST):

@@ -6,7 +6,6 @@ import nexa as ui
 from ..db import PERSONAL_PROJECT_ID
 from ..git_info import inspect_repo
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, rtl_input, split_git_url, tr
-from ..platform import is_android
 from ..state import HibiState, format_duration
 
 
@@ -92,9 +91,7 @@ def draw_startup(state: HibiState) -> None:
                                 clearable=True,
                                 width=ui.GROW(),
                             )
-                            # Native folder dialogs do not exist on Android
-                            # (nexa is compiled headless there) — hide Browse.
-                            if not is_android() and ui.button(
+                            if ui.button(
                                 tr(state, "browse"),
                                 icon=ui.Icon.FOLDER,
                                 variant=ui.ButtonVariant.SECONDARY,
@@ -222,7 +219,7 @@ def draw_startup(state: HibiState) -> None:
                                             ui.badge(f"Notes {len(p_notes)}", tone=ui.Tone.NEUTRAL)
                                             ui.badge(f"{tr(state, 'work_time')}: {format_duration(p_secs)}", tone=ui.Tone.ACCENT)
 
-                                    if proj["github_url"] and not is_android():
+                                    if proj["github_url"]:
                                         if ui.button(
                                             tr(state, "open_link"),
                                             icon=ui.Icon.EXTERNAL_LINK,

@@ -625,61 +625,6 @@ class HibiUpgradeTests(unittest.TestCase):
             fresh_state.current_view = "dashboard"
             db.conn.close()
 
-    def test_android_bridge_offscreen_and_input_mapping(self) -> None:
-        # The module must import without Kivy (lazy import inside run())
-        import os as _os
-
-        from hibi.android_host import (
-            HibiOffscreen,
-            KIVY_KEY_TO_NEXA,
-            map_kivy_modifiers,
-            map_touch_to_logical,
-        )
-        from hibi.platform import is_android
-
-        self.assertFalse(is_android())  # desktop test env
-        # Kivy keycode -> nexa Key spot checks
-        self.assertEqual(KIVY_KEY_TO_NEXA.get(276), ui.Key.LEFT)
-        self.assertEqual(KIVY_KEY_TO_NEXA.get(27), ui.Key.ESCAPE)
-        self.assertEqual(KIVY_KEY_TO_NEXA.get(13), ui.Key.ENTER)
-        # Kivy bottom-left origin flips to nexa top-left origin
-        self.assertEqual(map_touch_to_logical(0, 0, 800, 600, 800, 600), (0.0, 600.0))
-        self.assertEqual(map_touch_to_logical(800, 600, 800, 600, 800, 600), (800.0, 0.0))
-        self.assertEqual(map_kivy_modifiers("ctrl+shift"), ui.Mod.CTRL | ui.Mod.SHIFT)
-        self.assertEqual(map_kivy_modifiers(""), ui.Mod.NONE)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            _os.environ["HIBI_DATA_DIR"] = tmp
-            try:
-                off = HibiOffscreen(width=640, height=400, density=1.0)
-                self.assertFalse(off.state.git_stats.valid)  # never scrapes CWD
-                buf = off.render_frame()
-                self.assertEqual(len(buf), 640 * 400 * 4)
-                lit = sum(
-                    1
-                    for o in range(0, len(buf), 40)
-                    if buf[o] or buf[o + 1] or buf[o + 2]
-                )
-                self.assertGreater(lit, 10)  # actually drew UI content
-
-                # Input bridge calls must be crash-free on the headless ctx
-                off.pointer_down(320, 200)
-                off.pointer_move(340, 205)
-                off.pointer_up(340, 205)
-                off.scroll(0, -40)
-                off.key(int(ui.Key.ESCAPE), True)
-                off.key(int(ui.Key.ESCAPE), False)
-                off.text("hello")
-                off.focus(False)
-                off.focus(True)
-                off.render_frame()
-
-                off.resize(480, 320, 1.0)
-                self.assertEqual(len(off.render_frame()), 480 * 320 * 4)
-                off.shutdown()
-            finally:
-                _os.environ.pop("HIBI_DATA_DIR", None)
-
 
 class PomodoroEngineTests(unittest.TestCase):
     """PomodoroEngine: credit timing, break math, Blackhole, fast mode, steppers, formatters."""
