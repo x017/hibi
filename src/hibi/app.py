@@ -397,15 +397,20 @@ def _draw_sidebar(state: HibiState) -> None:
                 with ui.row(width=ui.FILL, direction=ui.TextDirection.LTR):
                     if ringing:
                         clk = format_pomo_ring(p_sess.ring_elapsed_seconds(now), fa=fa)
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=ui.Color.ACCENT, tabular=True)
+                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=ui.Color.ACCENT, tabular=True, width=ui.FILL)
                     elif p_sess.is_blackhole:
-                        clk = f"∞ {format_pomo_elapsed_clock(p_sess.elapsed_seconds(now), fa=fa)}"
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=20.0, tabular=True)
+                        clk = f"∞  {format_pomo_elapsed_clock(p_sess.elapsed_seconds(now), fa=fa)}"
+                        ui.text(clk, font=ui.FontRole.DISPLAY, size=19.0, tabular=True, width=ui.FILL)
                     else:
                         clk = format_pomo_clock(p_sess.remaining_seconds(now), fa=fa)
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, tabular=True)
+                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, tabular=True, width=ui.FILL)
 
-                ui.muted((p_sess.task_title or tr(state, "project_work"))[:26])
+                ui.text(
+                    p_sess.task_title or tr(state, "project_work"),
+                    size=12.0,
+                    color=ui.Color.TEXT_MUTED,
+                    width=ui.FILL,
+                )
                 with ui.id_scope("sb_pomo_active"):
                     if ringing:
                         if ui.button(

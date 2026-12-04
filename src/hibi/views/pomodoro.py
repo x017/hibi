@@ -42,8 +42,10 @@ from ..state import HibiState
 # --- View-local UI State ---
 _picker_open: bool = False
 _picker_search: str = ""
+_picker_kind_idx: int = 0  # 0=All, 1=Todos, 2=Milestones
 _picker_creating: bool = False
 _picker_new_title: str = ""
+_picker_new_is_ms: bool = False
 _settings_open: bool = False
 
 _profile_range_idx: int = 0  # 0=7d, 1=30d, 2=90d
@@ -115,6 +117,35 @@ def _palette_for(state: HibiState) -> _PomoPalette:
 # Custom Sharp-Cornered (`radius=0`) Pomodorus Canvas Primitives
 # ---------------------------------------------------------------------------
 
+def _fit_text_ellipsis(
+    ctx: ui.UI,
+    text: str,
+    *,
+    font: ui.FontRole | int = ui.FontRole.BODY,
+    size: float = 14.0,
+    max_width: float = 0.0,
+) -> str:
+    """Truncate ``text`` with ``…`` only when its measured pixel width exceeds ``max_width``."""
+    if not text or max_width <= 8.0:
+        return text
+    if ctx.measure_text(text, font=font, size=size).width <= max_width:
+        return text
+    ell = "…"
+    if ctx.measure_text(ell, font=font, size=size).width >= max_width:
+        return ell
+    lo, hi = 0, len(text)
+    best = ell
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid].rstrip() + ell
+        if ctx.measure_text(cand, font=font, size=size).width <= max_width:
+            best = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
 def _sharp_button(
     btn_id: str,
     label: str,
@@ -127,9 +158,23 @@ def _sharp_button(
     selected: bool = False,
     disabled: bool = False,
     font_size: float = 14.0,
+    align: str = "center",  # "center" | "start"
+    is_rtl: bool = False,
 ) -> bool:
-    """Sharp 0px-radius Pomodorus button with crisp 1px border or solid monochrome fill."""
+    """Sharp 0px-radius Pomodorus button with dynamic text-width fit so labels & ``∞`` never clip."""
     state_holder: dict[str, bool] = {"hovered": False}
+    icon_w = 16.0 if icon else 0.0
+    gap = 8.0 if (icon and label) else 0.0
+
+    ctx_now = ui.try_get_current_ui()
+    eff_width: ui.SizeLike = width
+    eff_height = float(height)
+    if ctx_now is not None and label:
+        m_pre = ctx_now.measure_text(label, font=ui.FontRole.MEDIUM, size=font_size)
+        eff_height = max(eff_height, m_pre.height + 12.0)
+        if isinstance(width, (int, float)):
+            pad_h = 28.0 if label and len(label) > 2 else 14.0
+            eff_width = max(float(width), icon_w + gap + m_pre.width + pad_h)
 
     def _paint(ctx: ui.UI, r: ui.Rect) -> None:
         hov = state_holder["hovered"] and not disabled
@@ -157,25 +202,42 @@ def _sharp_button(
             txt_c = _fade(pal.fg)
             ctx.draw_rect_border(r, bg, bdr, 1.0, radius=0.0)
 
-        m = ctx.measure_text(label, font=ui.FontRole.MEDIUM, size=font_size) if label else None
+        avail_txt_w = max(12.0, r.w - 24.0 - icon_w - gap)
+        draw_lbl = (
+            _fit_text_ellipsis(ctx, label, font=ui.FontRole.MEDIUM, size=font_size, max_width=avail_txt_w)
+            if label
+            else ""
+        )
+        m = ctx.measure_text(draw_lbl, font=ui.FontRole.MEDIUM, size=font_size) if draw_lbl else None
         tw = m.width if m else 0.0
         th = m.height if m else font_size
-        icon_w = 16.0 if icon else 0.0
-        gap = 8.0 if (icon and label) else 0.0
         total_w = icon_w + gap + tw
-        sx = r.x + (r.w - total_w) * 0.5
+
+        if align == "start":
+            if is_rtl:
+                right_x = r.x + r.w - 14.0
+                if icon:
+                    iy = r.y + (r.h - 16.0) * 0.5
+                    ctx.draw_icon(icon, (right_x - 16.0, iy, 16.0, 16.0), txt_c, size=15.0)
+                    right_x -= icon_w + gap
+                if draw_lbl:
+                    ty = r.y + (r.h - th) * 0.5
+                    ctx.draw_text(draw_lbl, (max(r.x + 10.0, right_x - tw), ty), txt_c, size=font_size, font=ui.FontRole.MEDIUM)
+                return
+            sx = r.x + 14.0
+        else:
+            sx = max(r.x + 8.0, r.x + (r.w - total_w) * 0.5)
 
         if icon:
             iy = r.y + (r.h - 16.0) * 0.5
             ctx.draw_icon(icon, (sx, iy, 16.0, 16.0), txt_c, size=15.0)
             sx += icon_w + gap
-        if label:
+        if draw_lbl:
             ty = r.y + (r.h - th) * 0.5
-            ctx.draw_text(label, (sx, ty), txt_c, size=font_size, font=ui.FontRole.MEDIUM)
+            ctx.draw_text(draw_lbl, (sx, ty), txt_c, size=font_size, font=ui.FontRole.MEDIUM)
 
-    res = ui.canvas(btn_id, width, height, paint=_paint)
+    res = ui.canvas(btn_id, eff_width, eff_height, paint=_paint)
     state_holder["hovered"] = res.hovered
-    # Repaint next frame if hover changes; immediate click response
     return bool(res.clicked and not disabled)
 
 
@@ -187,7 +249,7 @@ def _draw_nav_timer_badge(
 ) -> bool:
     """Exact Pomodorus NavBar timer badge with 3-stage escalation:
     - Idle: `⏱ Timer / تایمر`
-    - Running: accent scan frame icon + muted tabular countdown (`24:57`)
+    - Running: accent scan frame icon + muted tabular countdown (`24:57` or `∞ 00:12`)
     - Ringing: full accent border + bell + `+00:01` count-up
     """
     pomo = state.pomodoro
@@ -211,9 +273,14 @@ def _draw_nav_timer_badge(
     if ringing:
         txt = format_pomo_ring(sess.ring_elapsed_seconds(now), fa=fa)
     elif sess.is_blackhole:
-        txt = f"∞ {format_pomo_elapsed_clock(sess.elapsed_seconds(now), fa=fa)}"
+        txt = f"∞  {format_pomo_elapsed_clock(sess.elapsed_seconds(now), fa=fa)}"
     else:
         txt = format_pomo_clock(sess.remaining_seconds(now), fa=fa)
+
+    ctx_now = ui.try_get_current_ui()
+    m_pre = ctx_now.measure_text(txt, font=ui.FontRole.MEDIUM, size=13.5) if ctx_now is not None else None
+    badge_w = max(132.0, 24.0 + (m_pre.width if m_pre else 72.0) + 28.0)
+    badge_h = max(36.0, (m_pre.height if m_pre else 18.0) + 14.0)
 
     def _paint(ctx: ui.UI, r: ui.Rect) -> None:
         bdr = pal.accent if ringing else (pal.fg if active else pal.border)
@@ -222,18 +289,16 @@ def _draw_nav_timer_badge(
 
         m = ctx.measure_text(txt, font=ui.FontRole.MEDIUM, size=13.5)
         total_w = 16.0 + 8.0 + m.width
-        sx = r.x + (r.w - total_w) * 0.5
+        sx = max(r.x + 10.0, r.x + (r.w - total_w) * 0.5)
         iy = r.y + (r.h - 14.0) * 0.5
 
         if ringing:
             ctx.draw_icon(ui.Icon.BELL, (sx, iy, 15.0, 15.0), pal.accent, size=14.0)
             ctx.draw_text(txt, (sx + 23.0, r.y + (r.h - m.height) * 0.5), pal.accent, size=13.5, font=ui.FontRole.MEDIUM)
         else:
-            # Pomodorus running Scan icon in the accent color (4 corner brackets), digits in muted/fg!
             ic = pal.accent
             bx, by, bs = sx + 1.0, iy + 1.0, 12.0
             arm = 3.5
-            # Top-left, top-right, bottom-left, bottom-right scan corners
             ctx.draw_line((bx, by), (bx + arm, by), ic, 1.6)
             ctx.draw_line((bx, by), (bx, by + arm), ic, 1.6)
             ctx.draw_line((bx + bs, by), (bx + bs - arm, by), ic, 1.6)
@@ -251,7 +316,7 @@ def _draw_nav_timer_badge(
                 font=ui.FontRole.MEDIUM,
             )
 
-    res = ui.canvas("pomo_nav_timer_live", 124.0, 36.0, paint=_paint)
+    res = ui.canvas("pomo_nav_timer_live", badge_w, badge_h, paint=_paint)
     return res.clicked
 
 
@@ -293,24 +358,36 @@ def _draw_task_picker_trigger(
     has_selection: bool,
     is_rtl: bool,
     pal: _PomoPalette,
+    *,
+    is_milestone: bool = False,
 ) -> bool:
     """Top full-width 44px sharp bordered Task Picker bar (`07-start-screen.png`)."""
 
     def _paint(ctx: ui.UI, r: ui.Rect) -> None:
         ctx.draw_rect_border(r, pal.bg, pal.border, 1.0, radius=0.0)
         txt_col = pal.fg if has_selection else pal.muted_fg
-        m = ctx.measure_text(label, font=ui.FontRole.BODY, size=14.0)
+        icon_pad = 22.0 if is_milestone else 0.0
+        avail_w = max(24.0, r.w - 58.0 - icon_pad)
+        fitted = _fit_text_ellipsis(ctx, label, font=ui.FontRole.BODY, size=14.0, max_width=avail_w)
+        m = ctx.measure_text(fitted, font=ui.FontRole.BODY, size=14.0)
         ty = r.y + (r.h - m.height) * 0.5
 
         if is_rtl:
-            tx = r.x + r.w - 18.0 - m.width
+            right_edge = r.x + r.w - 18.0
+            if is_milestone:
+                ctx.draw_icon(ui.Icon.FLAG, (right_edge - 15.0, r.y + (r.h - 15.0) * 0.5, 15.0, 15.0), pal.accent, size=14.0)
+                right_edge -= icon_pad
+            tx = max(r.x + 36.0, right_edge - m.width)
             chev_x = r.x + 16.0
         else:
-            tx = r.x + 18.0
+            left_edge = r.x + 18.0
+            if is_milestone:
+                ctx.draw_icon(ui.Icon.FLAG, (left_edge, r.y + (r.h - 15.0) * 0.5, 15.0, 15.0), pal.accent, size=14.0)
+                left_edge += icon_pad
+            tx = left_edge
             chev_x = r.x + r.w - 28.0
 
-        ctx.draw_text(label, (tx, ty), txt_col, size=14.0, font=ui.FontRole.BODY)
-        # Double up/down chevron (`ChevronsUpDown` from Pomodorus)
+        ctx.draw_text(fitted, (tx, ty), txt_col, size=14.0, font=ui.FontRole.BODY)
         cy = r.y + r.h * 0.5
         ctx.draw_line((chev_x, cy - 2.5), (chev_x + 4.0, cy - 6.5), pal.muted_fg, 1.4)
         ctx.draw_line((chev_x + 4.0, cy - 6.5), (chev_x + 8.0, cy - 2.5), pal.muted_fg, 1.4)
@@ -321,16 +398,36 @@ def _draw_task_picker_trigger(
     return res.clicked
 
 
-def _draw_giant_clock(clock_id: str, text: str, color: ui.Color, size: float = 72.0) -> None:
-    """Centered giant display clock with zero jitter (`Pomodorus` `text-7xl font-bold`)."""
+def _draw_giant_clock(
+    clock_id: str,
+    text: str,
+    color: ui.Color,
+    size: float = 72.0,
+    *,
+    full_width: bool = False,
+    min_width: float = 236.0,
+) -> None:
+    """Centered giant display clock with dynamic sizing so ``∞`` & hours never clip."""
+    ctx_now = ui.try_get_current_ui()
+    m_pre = ctx_now.measure_text(text, font=ui.FontRole.DISPLAY, size=size) if ctx_now is not None else None
+    box_h = max(size + 28.0, (m_pre.height if m_pre else size) + 22.0)
+    box_w: ui.SizeLike = (
+        ui.FILL
+        if full_width
+        else max(float(min_width), (m_pre.width if m_pre else 240.0) + 40.0)
+    )
 
     def _paint(ctx: ui.UI, r: ui.Rect) -> None:
-        m = ctx.measure_text(text, font=ui.FontRole.DISPLAY, size=size)
-        tx = r.x + (r.w - m.width) * 0.5
+        eff_size = size
+        m = ctx.measure_text(text, font=ui.FontRole.DISPLAY, size=eff_size)
+        if m.width > r.w - 16.0 and m.width > 1.0:
+            eff_size = max(28.0, eff_size * ((r.w - 16.0) / m.width))
+            m = ctx.measure_text(text, font=ui.FontRole.DISPLAY, size=eff_size)
+        tx = max(r.x + 6.0, r.x + (r.w - m.width) * 0.5)
         ty = r.y + (r.h - m.height) * 0.5
-        ctx.draw_text(text, (tx, ty), color, size=size, font=ui.FontRole.DISPLAY)
+        ctx.draw_text(text, (tx, ty), color, size=eff_size, font=ui.FontRole.DISPLAY)
 
-    ui.canvas(clock_id, 260.0, size + 22.0, paint=_paint)
+    ui.canvas(clock_id, box_w, box_h, paint=_paint)
 
 
 # ---------------------------------------------------------------------------
@@ -471,9 +568,11 @@ def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:
         picked_id = ""
         has_pick = False
 
+    picked_is_ms = bool(selected_task["is_milestone"]) if selected_task is not None else False
+
     with ui.column(width=ui.FILL, gap=0.0):
         # 1) Top Seamless Task Picker Bar (`07-start-screen.png`)
-        if _draw_task_picker_trigger(picked_title[:48], has_pick, fa, pal):
+        if _draw_task_picker_trigger(picked_title, has_pick, fa, pal, is_milestone=picked_is_ms):
             _picker_open = True
 
         # 2) Main Framed Stage (`border` below picker)
@@ -489,14 +588,14 @@ def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:
             align=ui.Align.CENTER,
         ):
             # Subtle Pomodoro vs Blackhole ∞ mode toggle
-            with ui.row(gap=8.0, align=ui.Align.CENTER):
+            with ui.row(gap=8.0, align=ui.Align.CENTER, wrap=True, justify=ui.Justify.CENTER):
                 pomo_lbl = "پومودورو" if fa else "Pomodoro"
                 if _sharp_button(
                     "pomo_mode_std",
                     pomo_lbl,
                     pal,
-                    width=106.0,
-                    height=30.0,
+                    width=112.0,
+                    height=32.0,
                     variant="outline" if not pomo.blackhole_mode else "ghost",
                     selected=not pomo.blackhole_mode,
                     font_size=12.5,
@@ -507,8 +606,8 @@ def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:
                     "pomo_mode_bh",
                     tr(state, "pomo_blackhole"),
                     pal,
-                    width=116.0,
-                    height=30.0,
+                    width=132.0,
+                    height=32.0,
                     variant="outline" if pomo.blackhole_mode else "ghost",
                     selected=pomo.blackhole_mode,
                     font_size=12.5,
@@ -517,8 +616,17 @@ def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:
 
             # 3) Clock Stepper (`[ − ]   25:00 / ۲۵:۰۰   [ + ]` — always LTR so minus is on left!)
             if pomo.blackhole_mode:
-                bh_txt = f"∞  {format_pomo_clock(0, fa=fa)}"
-                _draw_giant_clock("pomo_bh_start_clk", bh_txt, pal.fg, size=66.0)
+                with ui.column(width=ui.FILL, align=ui.Align.CENTER, gap=8.0):
+                    with ui.row(width=ui.FILL, justify=ui.Justify.CENTER, direction=ui.TextDirection.LTR):
+                        bh_txt = f"∞  {format_pomo_clock(0, fa=fa)}"
+                        _draw_giant_clock("pomo_bh_start_clk", bh_txt, pal.fg, size=66.0, full_width=True)
+                    ui.text(
+                        tr(state, "pomo_blackhole_hint"),
+                        size=13.0,
+                        color=pal.muted_fg,
+                        width=ui.FILL,
+                        align=ui.TextAlign.CENTER,
+                    )
             else:
                 with ui.row(
                     align=ui.Align.CENTER,
@@ -595,26 +703,37 @@ def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:
 
 
 def _draw_task_picker_dialog(state: HibiState, pid: str, pal: _PomoPalette) -> None:
-    """Exact Pomodorus Task Picker (`08-category-picker.png`) with search & inline creation."""
-    global _picker_open, _picker_search, _picker_creating, _picker_new_title
+    """Exact Pomodorus Task Picker (`08-category-picker.png`) with Todo/Milestone filter & inline creation."""
+    global _picker_open, _picker_search, _picker_kind_idx
+    global _picker_creating, _picker_new_title, _picker_new_is_ms
 
+    fa = state.is_rtl
     tasks = state.db.list_tasks(pid)
     pending_tasks = [t for t in tasks if not t["completed"]]
+    if _picker_kind_idx == 1:
+        pending_tasks = [t for t in pending_tasks if not t["is_milestone"]]
+    elif _picker_kind_idx == 2:
+        pending_tasks = [t for t in pending_tasks if t["is_milestone"]]
+
     q = _picker_search.strip().lower()
     if q:
         pending_tasks = [
-            t for t in pending_tasks if q in t["title"].lower() or q in (t.get("category") or "").lower()
+            t
+            for t in pending_tasks
+            if q in t["title"].lower()
+            or q in (t.get("category") or "").lower()
+            or q in (t.get("milestone_label") or "").lower()
         ]
 
     with ui.column(
         width=ui.FILL,
-        max_width=500.0,
+        max_width=520.0,
         bg=pal.bg,
         border_color=pal.border,
         border=1.0,
         radius=0.0,
         pad=26.0,
-        gap=18.0,
+        gap=16.0,
         direction=state.direction,
     ):
         with ui.row(width=ui.FILL, align=ui.Align.CENTER):
@@ -632,6 +751,25 @@ def _draw_task_picker_dialog(state: HibiState, pid: str, pal: _PomoPalette) -> N
                 width=ui.FILL,
             )
 
+            with ui.row(width=ui.FILL, gap=8.0, align=ui.Align.CENTER, wrap=True):
+                for k_idx, k_lbl, k_icon in (
+                    (0, tr(state, "all"), ""),
+                    (1, tr(state, "todos_only"), ""),
+                    (2, tr(state, "milestones_only"), ui.Icon.FLAG),
+                ):
+                    if _sharp_button(
+                        f"pomo_pk_kind_{k_idx}",
+                        k_lbl,
+                        pal,
+                        width=96.0,
+                        height=30.0,
+                        variant="outline" if _picker_kind_idx == k_idx else "ghost",
+                        icon=k_icon,
+                        selected=(_picker_kind_idx == k_idx),
+                        font_size=12.5,
+                    ):
+                        _picker_kind_idx = k_idx
+
             with ui.column(
                 width=ui.FILL,
                 border_color=pal.border,
@@ -640,37 +778,52 @@ def _draw_task_picker_dialog(state: HibiState, pid: str, pal: _PomoPalette) -> N
                 pad=8.0,
                 gap=4.0,
             ):
-                with ui.scroll("pomo_picker_scroll", width=ui.FILL, height=220.0):
+                with ui.scroll("pomo_picker_scroll", width=ui.FILL, height=230.0):
                     with ui.column(width=ui.FILL, gap=6.0):
-                        # General Project Focus option
-                        is_proj_sel = state.pomo_task_id == "__project__"
-                        if _sharp_button(
-                            "pomo_pick_proj_general",
-                            tr(state, "project_work"),
-                            pal,
-                            width=ui.FILL,
-                            height=38.0,
-                            variant="outline" if is_proj_sel else "ghost",
-                            icon=ui.Icon.CLOCK,
-                            selected=is_proj_sel,
-                        ):
-                            state.pomo_task_id = "__project__"
-                            _picker_open = False
+                        if _picker_kind_idx == 0:
+                            is_proj_sel = state.pomo_task_id == "__project__"
+                            if _sharp_button(
+                                "pomo_pick_proj_general",
+                                tr(state, "project_work"),
+                                pal,
+                                width=ui.FILL,
+                                height=38.0,
+                                variant="outline" if is_proj_sel else "ghost",
+                                icon=ui.Icon.CLOCK,
+                                selected=is_proj_sel,
+                                align="start",
+                                is_rtl=fa,
+                            ):
+                                state.pomo_task_id = "__project__"
+                                _picker_open = False
 
                         for idx, t in enumerate(pending_tasks):
                             is_sel = state.pomo_task_id == t["id"]
+                            ms_tag = t.get("milestone_label") or tr(state, "milestone")
+                            row_lbl = f"[{ms_tag}]  {t['title']}" if t["is_milestone"] else t["title"]
                             if _sharp_button(
                                 f"pomo_pick_t_{idx}_{t['id']}",
-                                t["title"][:42],
+                                row_lbl,
                                 pal,
                                 width=ui.FILL,
                                 height=38.0,
                                 variant="outline" if is_sel else "ghost",
-                                icon=ui.Icon.FLAG if t["is_milestone"] else "",
+                                icon=ui.Icon.FLAG if t["is_milestone"] else ui.Icon.CHECK,
                                 selected=is_sel,
+                                align="start",
+                                is_rtl=fa,
                             ):
                                 state.pomo_task_id = t["id"]
                                 _picker_open = False
+
+                        if not pending_tasks and _picker_kind_idx != 0:
+                            ui.text(
+                                "No matching items in this filter.",
+                                color=pal.muted_fg,
+                                size=13.0,
+                                width=ui.FILL,
+                                align=ui.TextAlign.CENTER,
+                            )
 
             with ui.row(width=ui.FILL, align=ui.Align.CENTER):
                 if _sharp_button(
@@ -683,30 +836,62 @@ def _draw_task_picker_dialog(state: HibiState, pid: str, pal: _PomoPalette) -> N
                 ):
                     _picker_creating = True
                     _picker_new_title = _picker_search.strip()
+                    _picker_new_is_ms = _picker_kind_idx == 2
         else:
+            with ui.row(width=ui.FILL, gap=8.0, align=ui.Align.CENTER):
+                if _sharp_button(
+                    "pomo_pk_new_kind_todo",
+                    tr(state, "todo_item"),
+                    pal,
+                    width=96.0,
+                    height=32.0,
+                    variant="outline" if not _picker_new_is_ms else "ghost",
+                    selected=not _picker_new_is_ms,
+                    font_size=12.5,
+                ):
+                    _picker_new_is_ms = False
+                if _sharp_button(
+                    "pomo_pk_new_kind_ms",
+                    tr(state, "milestone"),
+                    pal,
+                    width=116.0,
+                    height=32.0,
+                    variant="outline" if _picker_new_is_ms else "ghost",
+                    icon=ui.Icon.FLAG,
+                    selected=_picker_new_is_ms,
+                    font_size=12.5,
+                ):
+                    _picker_new_is_ms = True
+
             _picker_new_title = rtl_input(
                 "pomo_pk_new_title",
                 _picker_new_title,
                 placeholder=tr(state, "new_task_placeholder"),
                 width=ui.FILL,
             )
-            with ui.row(width=ui.FILL, gap=10.0, align=ui.Align.CENTER):
+            with ui.row(width=ui.FILL, gap=10.0, align=ui.Align.CENTER, wrap=True):
                 if _sharp_button(
                     "pomo_pk_save_new",
-                    tr(state, "pomo_add_task"),
+                    tr(state, "add_milestone") if _picker_new_is_ms else tr(state, "pomo_add_task"),
                     pal,
-                    width=130.0,
+                    width=136.0,
                     height=38.0,
                     variant="primary",
                     disabled=not _picker_new_title.strip(),
                 ):
                     try:
-                        tid = state.workspace.quick_add(pid, _picker_new_title.strip())
+                        extra_kw = (
+                            {"is_milestone": True, "milestone_label": tr(state, "milestone"), "tags": ["milestone"]}
+                            if _picker_new_is_ms
+                            else {}
+                        )
+                        tid = state.workspace.quick_add(pid, _picker_new_title.strip(), **extra_kw)
                     except ValueError as exc:
                         state.notify(str(exc), ui.Tone.WARNING)
                     else:
                         state.pomo_task_id = tid
                         _picker_new_title = ""
+                        _picker_new_is_ms = False
                         _picker_creating = False
                         _picker_open = False
 
@@ -867,18 +1052,32 @@ def _draw_running_screen(
     fa = state.is_rtl
 
     with ui.column(width=ui.FILL, align=ui.Align.CENTER, gap=24.0):
-        # 1) Muted task title or break kind
+        # 1) Full-width wrapped task title (never chopped mid-word!)
         lbl = _session_display_label(state, sess)
         if sess.is_blackhole:
-            lbl = f"∞  {lbl}"
-        ui.muted(lbl[:56])
+            ui.text(
+                tr(state, "pomo_blackhole"),
+                size=13.0,
+                font=ui.FontRole.MEDIUM,
+                color=pal.fg,
+                width=ui.FILL,
+                align=ui.TextAlign.CENTER,
+            )
+        ui.text(
+            lbl,
+            size=14.0,
+            color=pal.muted_fg,
+            width=ui.FILL,
+            align=ui.TextAlign.CENTER,
+        )
 
-        # 2) Giant Tabular Countdown (or Elapsed in Blackhole mode)
-        if sess.is_blackhole:
-            clk_txt = format_pomo_elapsed_clock(sess.elapsed_seconds(now), fa=fa)
-        else:
-            clk_txt = format_pomo_clock(sess.remaining_seconds(now), fa=fa)
-        _draw_giant_clock("pomo_running_clk", clk_txt, pal.fg, size=76.0)
+        # 2) Giant Tabular Countdown (or ∞ + Elapsed in Blackhole mode, full width so ∞ & hours never clip)
+        with ui.row(width=ui.FILL, justify=ui.Justify.CENTER, direction=ui.TextDirection.LTR):
+            if sess.is_blackhole:
+                clk_txt = f"∞  {format_pomo_elapsed_clock(sess.elapsed_seconds(now), fa=fa)}"
+            else:
+                clk_txt = format_pomo_clock(sess.remaining_seconds(now), fa=fa)
+            _draw_giant_clock("pomo_running_clk", clk_txt, pal.fg, size=72.0 if sess.is_blackhole else 76.0, full_width=True)
 
         # 3) Thin 4px Monochrome Progress Bar (RTL-aware)
         _draw_progress_bar(sess.progress_ratio(now), fa, pal, width=320.0)
@@ -888,12 +1087,12 @@ def _draw_running_screen(
 
         # 5) Calm Session Action
         if sess.is_blackhole:
-            with ui.row(gap=12.0, align=ui.Align.CENTER):
+            with ui.row(gap=12.0, align=ui.Align.CENTER, wrap=True, justify=ui.Justify.CENTER):
                 if _sharp_button(
                     "pomo_bh_stop_credit",
                     tr(state, "pomo_stop_credit"),
                     pal,
-                    width=196.0,
+                    width=204.0,
                     height=40.0,
                     variant="primary",
                     icon=ui.Icon.CHECK,
@@ -909,7 +1108,7 @@ def _draw_running_screen(
                     "pomo_bh_discard",
                     f"✕  {tr(state, 'pomo_discard')}",
                     pal,
-                    width=116.0,
+                    width=120.0,
                     height=40.0,
                     variant="ghost",
                 ):
@@ -952,27 +1151,34 @@ def _draw_ringing_screen(
     resting = sess.is_break
 
     with ui.column(width=ui.FILL, align=ui.Align.CENTER, gap=22.0):
-        ui.muted(_session_display_label(state, sess)[:56])
+        ui.text(
+            _session_display_label(state, sess),
+            size=14.0,
+            color=pal.muted_fg,
+            width=ui.FILL,
+            align=ui.TextAlign.CENTER,
+        )
 
         # Bell + Bold Ring Headline (`پومودورو تموم شد!` / `Pomodoro Complete!`)
         headline = tr(state, "pomo_ring_break_title") if resting else tr(state, "pomo_ring_work_title")
-        with ui.row(align=ui.Align.CENTER, gap=12.0):
+        with ui.row(align=ui.Align.CENTER, justify=ui.Justify.CENTER, gap=12.0, wrap=True):
             ui.icon(ui.Icon.BELL, size=28, color=pal.muted_fg)
             ui.text(headline, font=ui.FontRole.DISPLAY, size=32.0)
 
         # Giant accent Count-UP Ring Clock (`+۰۰:۰۱` / `+00:01`)
-        ring_txt = format_pomo_ring(sess.ring_elapsed_seconds(now), fa=fa)
-        _draw_giant_clock("pomo_ringing_clk", ring_txt, pal.accent, size=76.0)
+        with ui.row(width=ui.FILL, justify=ui.Justify.CENTER, direction=ui.TextDirection.LTR):
+            ring_txt = format_pomo_ring(sess.ring_elapsed_seconds(now), fa=fa)
+            _draw_giant_clock("pomo_ringing_clk", ring_txt, pal.accent, size=76.0, full_width=True)
 
         # Square Cycle Dots (`■ ■ □ □`)
         _draw_cycle_dots(pomo.cycle_count, pomo.per_cycle, pal)
 
         # Context Hint
         if resting:
-            ui.muted(tr(state, "pomo_ring_break_hint"))
+            ui.text(tr(state, "pomo_ring_break_hint"), color=pal.muted_fg, width=ui.FILL, align=ui.TextAlign.CENTER)
         else:
             hint_key = "pomo_ring_work_hint" if pomo.break_survives(now) else "pomo_ring_work_hint_nobreak"
-            ui.muted(tr(state, hint_key))
+            ui.text(tr(state, hint_key), color=pal.muted_fg, width=ui.FILL, align=ui.TextAlign.CENTER)
 
         # Confirmed-Transition Actions
         if resting:

@@ -122,6 +122,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "pomo_continue_work": "Start next Pomodoro",
         "pomo_confirm_break": "Done for now",
         "pomo_blackhole": "Blackhole ∞",
+        "pomo_blackhole_hint": "Open-ended deep focus · counts up until you stop & credit",
         "pomo_stop_credit": "Stop & Credit Focus",
         "pomo_discard": "Discard",
         "pomo_focused_hours": "Hours of Focused Work",
@@ -172,8 +173,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "gantt_chart": "Gantt Timeline",
         "task_calendar": "Calendar",
         "add_task": "Add Task",
+        "add_milestone": "Add Milestone",
+        "close_composer": "Close Composer",
         "new_task_placeholder": "Add a task or milestone...",
+        "todo_item": "Todo",
+        "todos_only": "Todos",
         "milestone": "Milestone",
+        "milestone_label": "Milestone Label",
         "milestones_only": "Milestones",
         "all": "All",
         "pending": "Pending",
@@ -241,6 +247,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "pomo_continue_work": "شروع پومودورو بعدی",
         "pomo_confirm_break": "فعلاً بسمه",
         "pomo_blackhole": "سیاه‌چاله ∞",
+        "pomo_blackhole_hint": "تمرکز باز بدون سقف زمانی · تا لحظه توقف ثبت می‌شود",
         "pomo_stop_credit": "توقف و ثبت زمان",
         "pomo_discard": "بی‌خیال",
         "pomo_focused_hours": "ساعت کار متمرکز",
@@ -291,9 +298,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "gantt_chart": "نمودار گانت",
         "task_calendar": "تقویم",
         "add_task": "افزودن کار",
+        "add_milestone": "افزودن نقطه عطف",
+        "close_composer": "بستن فرم",
         "new_task_placeholder": "عنوان کار یا نقطه عطف جدید...",
+        "todo_item": "کار",
+        "todos_only": "کارها",
         "milestone": "نقطه عطف",
-        "milestones_only": "فقط نقاط عطف",
+        "milestone_label": "برچسب نقطه عطف",
+        "milestones_only": "نقاط عطف",
         "all": "همه",
         "pending": "در جریان",
         "completed": "تکمیل‌شده",
@@ -541,11 +553,11 @@ class LocaleFontManager:
                 else:
                     ctx.font_set_role(ui.FontRole.BODY, def_body)
                     ctx.font_set_role(ui.FontRole.MEDIUM, def_med)
-                    ctx.font_set_role(ui.FontRole.DISPLAY, def_disp)
+                    ctx.font_set_role(ui.FontRole.DISPLAY, def_med if lang_code == "fa" else def_disp)
             else:
                 ctx.font_set_role(ui.FontRole.BODY, def_body)
                 ctx.font_set_role(ui.FontRole.MEDIUM, def_med)
-                ctx.font_set_role(ui.FontRole.DISPLAY, def_disp)
+                ctx.font_set_role(ui.FontRole.DISPLAY, def_med if lang_code == "fa" else def_disp)
 
             mono_resolved = resolve_font_spec(mono_spec) if mono_spec else None
             if mono_resolved is not None:

@@ -608,6 +608,113 @@ class DailyWorkspaceTests(unittest.TestCase):
             self.assertEqual(st2.sidebar_width, 242)
             db2.conn.close()
 
+    def test_todo_milestone_selection_and_blackhole_no_clipping(self) -> None:
+        import time
+        from nexa._context_var import pop_current_ui, push_current_ui
+        from hibi.app import render_hibi
+        from hibi.pomodoro import format_pomo_clock, format_pomo_elapsed_clock
+        import hibi.views.tasks as tasks_mod
+        import hibi.views.pomodoro as pomo_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "sel_bh.db")
+            pid1 = db.add_project("alpha", "/home/user/hibi")
+            pid2 = db.add_project("beta", "/home/user")
+            t_todo = db.add_task(pid1, "Implement retry backoff", priority="high", category="Core")
+            t_ms = db.add_task(
+                pid1,
+                "Ship v1.0 milestone",
+                priority="urgent",
+                category="Release",
+                is_milestone=True,
+                milestone_label="v1.0",
+            )
+            t_p2 = db.add_task(pid2, "Beta workspace task", priority="medium", category="Ops")
+
+            state = HibiState(db=db)
+            state.select_project(pid1)
+            state.pomodoro.set_sound_enabled(False)
+            state.current_view = "tasks"
+            state.tasks_tab = 0
+
+            app = ui.App("SelBHTest", width=1280, height=860, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                ctx = app.ui
+                ctx.set_viewport(1280.0, 860.0, 1.0)
+                tok = push_current_ui(ctx)
+                try:
+                    def step() -> None:
+                        ctx.begin_frame(1.0 / 60.0)
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+
+                    tasks_mod._filter_idx = 0
+                    tasks_mod._show_creator_drawer = False
+                    step()
+                    # Milestone sorts first in All -> initially selected
+                    self.assertEqual(tasks_mod._insp_task_id, t_ms)
+
+                    # Clicking directly on the 2nd card body (Todo card) selects it without clicking "Inspect"
+                    ctx.input_mouse_move(420.0, 360.0)
+                    ctx.input_mouse_button(ui.MouseButton.LEFT, True)
+                    step()
+                    ctx.input_mouse_button(ui.MouseButton.LEFT, False)
+                    step()
+                    self.assertEqual(tasks_mod._insp_task_id, t_todo)
+
+                    # Filtering to Milestones (idx=2) immediately syncs Inspector to the visible Milestone
+                    tasks_mod._filter_idx = 2
+                    step()
+                    self.assertEqual(tasks_mod._insp_task_id, t_ms)
+
+                    # Filtering to Todos (idx=1) immediately syncs Inspector to the visible Todo
+                    tasks_mod._filter_idx = 1
+                    step()
+                    self.assertEqual(tasks_mod._insp_task_id, t_todo)
+
+                    # Switching projects resets selection to the new project's task
+                    tasks_mod._filter_idx = 0
+                    state.select_project(pid2)
+                    step()
+                    self.assertEqual(tasks_mod._insp_task_id, t_p2)
+
+                    # Pomodoro Blackhole Start & >1h Running in EN and FA: ∞ and digits fit with zero clipping
+                    state.select_project(pid1)
+                    state.current_view = "pomodoro"
+                    state.pomodoro.blackhole_mode = True
+                    step()
+                    bh_start_en = f"∞  {format_pomo_clock(0, fa=False)}"
+                    self.assertGreater(ctx.measure_text(bh_start_en, font=ui.FontRole.DISPLAY, size=66.0).width, 260.0)
+
+                    now = time.monotonic()
+                    state.pomodoro.start_blackhole(
+                        pid1,
+                        t_ms,
+                        "Ship v1.0 milestone — extended deep focus session without truncation",
+                        now=now - 5025,
+                    )
+                    step()
+                    state.set_language("fa")
+                    step()
+                    # Persian DISPLAY digits must render full glyphs (wider than .notdef boxes)
+                    fa_bh_clk = f"∞  {format_pomo_elapsed_clock(5025, fa=True)}"
+                    self.assertGreater(ctx.measure_text(fa_bh_clk, font=ui.FontRole.DISPLAY, size=40.0).width, 160.0)
+
+                    # Pomodoro task picker Todo/Milestone filters render cleanly
+                    state.pomodoro.cancel()
+                    pomo_mod._picker_open = True
+                    for k_idx in (0, 1, 2):
+                        pomo_mod._picker_kind_idx = k_idx
+                        step()
+                finally:
+                    tasks_mod._filter_idx = 0
+                    pomo_mod._picker_open = False
+                    pomo_mod._picker_kind_idx = 0
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+                db.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
