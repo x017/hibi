@@ -1,15 +1,15 @@
 """Daily Workspace: review, recurring work, linked knowledge and integrations."""
 from __future__ import annotations
 
+from collections import deque
 from datetime import date, timedelta
 from pathlib import Path
 import json
-import math
 
 import nexa as ui
 from nexa._context_var import get_current_ui
 
-from ..db import parse_iso_date
+from ..db import compute_markdown_checklist, parse_iso_date
 from ..integrations import fetch_pull_requests, snapshot
 from ..i18n import rtl_input
 from ..state import HibiState
@@ -21,6 +21,12 @@ _import_path = ''
 _import_picker_open = False
 _task_index = 0
 _note_index = 0
+_graph_mode = 0
+_graph_top_down = False
+_node_views: dict[str, ui.NodeView] = {}
+_node_grid_toggle = ui.CanvasToggle(ui.Icon.GRID_3X3, label='Grid', on=True)
+_node_pos_cache: dict[str, dict[str, list[float]]] = {}
+_last_ne_selected: dict[str, set[str]] = {}
 _github_future = None
 _github_project = ''
 _github_results: dict[str, list] = {}
@@ -229,8 +235,76 @@ def draw_note_links(state: HibiState, note_id: str) -> None:
             ui.badge(f'Unresolved [[{target}]]', tone=ui.Tone.WARNING)
 
 
+def _auto_layout_notes(notes: list[dict], edges: list[tuple[str, str]]) -> dict[str, list[float]]:
+    """Arrange notes into readable left-to-right topological columns."""
+    ids = [n['id'] for n in notes]
+    id_set = set(ids)
+    out_adj: dict[str, list[str]] = {nid: [] for nid in ids}
+    in_deg: dict[str, int] = {nid: 0 for nid in ids}
+    for a, b in edges:
+        if a in id_set and b in id_set and a != b and b not in out_adj[a]:
+            out_adj[a].append(b)
+            in_deg[b] += 1
+
+    connected = [nid for nid in ids if out_adj[nid] or in_deg[nid] > 0]
+    isolated = [nid for nid in ids if not out_adj[nid] and in_deg[nid] == 0]
+
+    layer: dict[str, int] = {}
+    roots = [nid for nid in connected if in_deg[nid] == 0]
+    if not roots and connected:
+        roots = [max(connected, key=lambda k: len(out_adj[k]) - in_deg[k])]
+
+    queue = deque(roots)
+    for r in roots:
+        layer[r] = 0
+    while queue:
+        cur = queue.popleft()
+        for nxt in out_adj[cur]:
+            if nxt not in layer:
+                layer[nxt] = min(5, layer[cur] + 1)
+                queue.append(nxt)
+    for nid in connected:
+        if nid not in layer:
+            layer[nid] = 0
+
+    columns: dict[int, list[str]] = {}
+    for nid in connected:
+        columns.setdefault(layer[nid], []).append(nid)
+
+    positions: dict[str, list[float]] = {}
+    for col_idx in sorted(columns):
+        for row_idx, nid in enumerate(columns[col_idx]):
+            positions[nid] = [36.0 + col_idx * 276.0, 26.0 + row_idx * 130.0]
+
+    base_y = (max((p[1] for p in positions.values()), default=-90.0) + 140.0) if positions else 26.0
+    for idx, nid in enumerate(isolated):
+        col_i = idx % 3
+        row_i = idx // 3
+        positions[nid] = [36.0 + col_i * 276.0, base_y + row_i * 126.0]
+    return positions
+
+
+def _get_project_positions(state: HibiState, pid: str, visible: list[dict], edges: list[tuple[str, str]]) -> dict[str, list[float]]:
+    if pid not in _node_pos_cache:
+        try:
+            raw = json.loads(state.db.get_setting(f'graph_pos:{pid}', '{}'))
+            _node_pos_cache[pid] = {
+                str(k): [float(v[0]), float(v[1])]
+                for k, v in raw.items()
+                if isinstance(v, (list, tuple)) and len(v) == 2
+            }
+        except Exception:
+            _node_pos_cache[pid] = {}
+    saved = _node_pos_cache[pid]
+    defaults = _auto_layout_notes(visible, edges)
+    for n in visible:
+        if n['id'] not in saved:
+            saved[n['id']] = defaults[n['id']]
+    return saved
+
+
 def _knowledge(state: HibiState, pid: str) -> None:
-    global _import_path, _import_picker_open, _note_index
+    global _import_path, _import_picker_open, _note_index, _graph_mode, _graph_top_down
     with ui.card(width=ui.FILL, pad=20, gap=12):
         ui.heading('Bring your Markdown / Obsidian vault with you', level=3)
         with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
@@ -262,77 +336,218 @@ def _knowledge(state: HibiState, pid: str) -> None:
         ui.muted('Recursive .md import, folder hierarchy preserved. Existing imported files are skipped; external vault files are never modified.')
 
     notes, edges, unresolved = state.workspace.relationships(pid)
-    with ui.card(width=ui.FILL, pad=20, gap=12):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
-            ui.heading('Knowledge map', level=3)
-            ui.spacer()
+    with ui.card(width=ui.FILL, pad=20, gap=14):
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, wrap=True):
+            ui.heading('Knowledge graph', level=3)
             ui.badge(f'{len(notes)} notes · {len(edges)} links', tone=ui.Tone.ACCENT)
             if unresolved:
                 ui.badge(f'{len(unresolved)} unresolved', tone=ui.Tone.WARNING)
+            ui.spacer()
+            _graph_mode = ui.segmented(
+                'knowledge_graph_mode',
+                ['Node Canvas', 'Flow Graph', 'Link Flow & Map'],
+                _graph_mode,
+            )
+
         if not notes:
             ui.muted('Create or import notes to start linking.')
             return
 
         _note_index = min(max(0, _note_index), len(notes) - 1)
-        active_note = notes[_note_index]
-        visible = notes[:24]
-        positions_out: dict[str, tuple[float, float]] = {}
-
-        def _compute_positions(rect: ui.Rect) -> dict[str, tuple[float, float]]:
-            pos: dict[str, tuple[float, float]] = {}
-            rx = max(24.0, min(rect.w * 0.36, rect.w / 2.0 - 95.0))
-            ry = max(24.0, rect.h * 0.36)
-            cx_mid = rect.x + rect.w * 0.5
-            cy_mid = rect.y + rect.h * 0.5
-            if len(visible) == 1:
-                pos[visible[0]['id']] = (cx_mid, cy_mid)
-                return pos
-            for i, n in enumerate(visible):
-                angle = -math.pi / 2.0 + (2.0 * math.pi * i / len(visible))
-                pos[n['id']] = (cx_mid + math.cos(angle) * rx, cy_mid + math.sin(angle) * ry)
-            return pos
-
-        def paint_graph(ctx: ui.UI, rect: ui.Rect) -> None:
-            if rect.w <= 10.0 or rect.h <= 10.0:
-                return
-            ctx.draw_rect(rect, ui.Color.SURFACE_MUTED, radius=10.0)
-            pos = _compute_positions(rect)
-            positions_out.clear()
-            positions_out.update(pos)
-            for a, b in edges:
-                if a in pos and b in pos:
-                    incident = active_note['id'] in (a, b)
-                    ctx.draw_line(
-                        pos[a],
-                        pos[b],
-                        ui.Color.ACCENT if incident else ui.Color.BORDER,
-                        2.0 if incident else 1.3,
-                    )
-            for n in visible:
-                x, y = pos[n['id']]
-                is_sel = n['id'] == active_note['id']
-                ctx.draw_circle((x, y), 7.0 if is_sel else 5.0, ui.Color.ACCENT if is_sel else ui.Color.TEXT_SECONDARY)
-                lbl = n['title'][:20]
-                lx = min(rect.x + rect.w - 130.0, max(rect.x + 10.0, x + 9.0))
-                ly = min(rect.y + rect.h - 18.0, max(rect.y + 6.0, y - 7.0))
-                ctx.draw_text(lbl, (lx, ly), ui.Color.FOREGROUND if is_sel else ui.Color.TEXT_SECONDARY, size=12.0)
+        visible = notes[:40]
+        idx_by_id = {n['id']: i for i, n in enumerate(visible)}
+        vis_edges = [
+            (a, b)
+            for a, b in dict.fromkeys(edges)
+            if a in idx_by_id and b in idx_by_id and a != b
+        ]
+        out_counts: dict[str, int] = {n['id']: 0 for n in visible}
+        in_counts: dict[str, int] = {n['id']: 0 for n in visible}
+        unresolved_by_src: dict[str, int] = {n['id']: 0 for n in visible}
+        for a, b in vis_edges:
+            out_counts[a] += 1
+            in_counts[b] += 1
+        for src, _ in unresolved:
+            if src in unresolved_by_src:
+                unresolved_by_src[src] += 1
 
         ctx = get_current_ui()
-        canvas_res = ctx.canvas('knowledge_map', width=ui.FILL, height=270, paint=paint_graph)
-        if canvas_res.clicked and canvas_res.rect.w > 10.0:
-            pos = positions_out or _compute_positions(canvas_res.rect)
-            mx, my = float(canvas_res.mouse.x), float(canvas_res.mouse.y)
-            best_idx = None
-            best_d2 = 26.0 * 26.0
-            for idx, n in enumerate(visible):
-                nx, ny = pos.get(n['id'], (-999.0, -999.0))
-                d2 = (mx - nx) ** 2 + (my - ny) ** 2
-                if d2 <= best_d2:
-                    best_d2 = d2
-                    best_idx = idx
-            if best_idx is not None:
-                _note_index = best_idx
-                active_note = notes[_note_index]
+
+        if _graph_mode == 0:
+            # --- Mode 0: Interactive Pan/Zoom Node Editor + Floating Canvas Controls ---
+            view = _node_views.setdefault(pid, ui.NodeView(24.0, 20.0, 1.0))
+            pos_map = _get_project_positions(state, pid, visible, vis_edges)
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                ui.muted('Drag note cards to arrange spatially · drag from Links out → Backlinks to add a [[Wiki Link]].')
+                ui.spacer()
+                if ui.button('Reset layout', icon=ui.Icon.ROTATE_CCW, size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
+                    fresh = _auto_layout_notes(visible, vis_edges)
+                    _node_pos_cache[pid] = fresh
+                    pos_map = fresh
+                    state.db.set_setting(f'graph_pos:{pid}', json.dumps(fresh))
+                    view.x, view.y, view.zoom = 24.0, 20.0, 1.0
+
+            xs = [pos_map[n['id']][0] for n in visible]
+            ys = [pos_map[n['id']][1] for n in visible]
+            bounds = ui.Rect(
+                min(xs, default=0.0) - 24.0,
+                min(ys, default=0.0) - 24.0,
+                (max(xs, default=260.0) - min(xs, default=0.0)) + 260.0,
+                (max(ys, default=140.0) - min(ys, default=0.0)) + 150.0,
+            )
+
+            moved_any = False
+            cur_selected_ids: set[str] = set()
+            with ui.column(width=ui.FILL, gap=0):
+                with ctx.node_editor(
+                    f'knowledge_node_editor_{pid}',
+                    view,
+                    width=ui.FILL,
+                    height=440.0,
+                    no_grid=not _node_grid_toggle.on,
+                ) as ed:
+                    if ed:
+                        for i, n in enumerate(visible):
+                            nid = n['id']
+                            nx, ny = pos_map[nid]
+                            n_icon = ui.Icon.PIN if n.get('pinned') else ui.Icon.FILE_TEXT
+                            with ed.node(i + 1, nx, ny, n['title'][:26], width=228.0, icon=n_icon) as ns:
+                                ed.input(10_000 + i, f'Backlinks ({in_counts[nid]})')
+                                with ed.content():
+                                    words = len((n.get('content') or '').split())
+                                    chk = compute_markdown_checklist(n.get('content') or '')
+                                    meta = f"{n['folder']} · {words}w"
+                                    if chk is not None:
+                                        meta += f' · ☑ {chk[0]}/{chk[1]}'
+                                    ui.muted(meta)
+                                ed.output(20_000 + i, f'Links out ({out_counts[nid]})')
+                            if abs(ns.x - nx) > 0.5 or abs(ns.y - ny) > 0.5:
+                                pos_map[nid] = [round(ns.x, 1), round(ns.y, 1)]
+                                moved_any = True
+                            if ns.selected:
+                                cur_selected_ids.add(nid)
+                        for e_idx, (src_id, dst_id) in enumerate(vis_edges):
+                            ed.link(30_000 + e_idx, 20_000 + idx_by_id[src_id], 10_000 + idx_by_id[dst_id])
+                ctx.canvas_controls(
+                    f'knowledge_canvas_rail_{pid}',
+                    view,
+                    content=bounds,
+                    toggles=[_node_grid_toggle],
+                )
+
+            if moved_any:
+                state.db.set_setting(f'graph_pos:{pid}', json.dumps(pos_map))
+
+            prev_sel = _last_ne_selected.get(pid, set())
+            newly_sel = cur_selected_ids - prev_sel
+            _last_ne_selected[pid] = cur_selected_ids
+            if newly_sel:
+                picked_nid = next(iter(newly_sel))
+                if picked_nid in idx_by_id:
+                    _note_index = idx_by_id[picked_nid]
+
+            for pin_a, pin_b in ed.created_links:
+                src_i = dst_i = -1
+                if 20_000 <= pin_a < 20_000 + len(visible) and 10_000 <= pin_b < 10_000 + len(visible):
+                    src_i, dst_i = pin_a - 20_000, pin_b - 10_000
+                elif 20_000 <= pin_b < 20_000 + len(visible) and 10_000 <= pin_a < 10_000 + len(visible):
+                    src_i, dst_i = pin_b - 20_000, pin_a - 10_000
+                if 0 <= src_i < len(visible) and 0 <= dst_i < len(visible) and src_i != dst_i:
+                    if state.workspace.add_wiki_link(visible[src_i]['id'], visible[dst_i]['id']):
+                        state.notify(f"Linked [[{visible[dst_i]['title']}]]", ui.Tone.SUCCESS)
+
+            for removed_lid in ed.removed_links:
+                e_idx = removed_lid - 30_000
+                if 0 <= e_idx < len(vis_edges):
+                    src_id, dst_id = vis_edges[e_idx]
+                    if state.workspace.remove_wiki_link(src_id, dst_id):
+                        state.notify('Removed wiki-link', ui.Tone.INFO)
+
+        elif _graph_mode == 1:
+            # --- Mode 1: Native Dependency / Reference Flow Graph (ui.graph_view) ---
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                ui.muted('Click a node to inspect · double-click to open directly in Notes Studio.')
+                ui.spacer()
+                orient_idx = 1 if _graph_top_down else 0
+                _graph_top_down = ui.segmented('knowledge_flow_dir', ['Left → Right', 'Top → Down'], orient_idx) == 1
+
+            gv_nodes = []
+            for i, n in enumerate(visible):
+                nid = n['id']
+                if i == _note_index or n.get('pinned'):
+                    tone = 'accent'
+                elif unresolved_by_src[nid] > 0:
+                    tone = 'warning'
+                elif compute_markdown_checklist(n.get('content') or '') is not None:
+                    tone = 'success'
+                elif out_counts[nid] + in_counts[nid] > 0:
+                    tone = 'info'
+                else:
+                    tone = 'neutral'
+                gv_nodes.append({
+                    'label': n['title'][:28],
+                    'detail': f"{n['folder']} · {out_counts[nid]} out · {in_counts[nid]} in",
+                    'tone': tone,
+                })
+            gv_edges = [{'from': idx_by_id[a], 'to': idx_by_id[b]} for a, b in vis_edges]
+            gv_res = ui.graph_view(
+                f'knowledge_flow_graph_{pid}',
+                gv_nodes,
+                gv_edges,
+                width=ui.FILL,
+                height=350.0,
+                top_down=_graph_top_down,
+                selected=min(_note_index, len(visible) - 1),
+            )
+            if 0 <= gv_res.selected < len(visible) and gv_res.selected != _note_index:
+                _note_index = gv_res.selected
+            if 0 <= gv_res.activated < len(visible):
+                _open_note(state, visible[gv_res.activated]['id'])
+
+        else:
+            # --- Mode 2: Reference Flow Sankey + Note Weight Treemap ---
+            if vis_edges:
+                ui.muted('Reference flow (outgoing notes → referenced notes) · click a bar or tile to select.')
+                src_ids = list(dict.fromkeys(a for a, _ in vis_edges))
+                dst_ids = list(dict.fromkeys(b for _, b in vis_edges))
+                sk_labels = (
+                    [f"{visible[idx_by_id[sid]]['title'][:22]} ↗" for sid in src_ids]
+                    + [f"↘ {visible[idx_by_id[did]]['title'][:22]}" for did in dst_ids]
+                )
+                sk_owner_idx = [idx_by_id[sid] for sid in src_ids] + [idx_by_id[did] for did in dst_ids]
+                src_pos = {sid: i for i, sid in enumerate(src_ids)}
+                dst_pos = {did: len(src_ids) + i for i, did in enumerate(dst_ids)}
+                sk_links = [ui.SankeyLink(src_pos[a], dst_pos[b], 1.0) for a, b in vis_edges]
+                sk_clicked = ui.sankey(
+                    f'knowledge_sankey_{pid}',
+                    sk_labels,
+                    sk_links,
+                    width=ui.FILL,
+                    height=205.0,
+                    format='%.0f',
+                )
+                if 0 <= sk_clicked < len(sk_owner_idx):
+                    _note_index = sk_owner_idx[sk_clicked]
+            else:
+                ui.muted('No wiki-links between notes yet — add [[Note Title]] or connect pins in Node Canvas to see reference flow.')
+
+            ui.muted('Knowledge density map (sized by link degree & word count):')
+            tm_items = [
+                ui.VizItem(
+                    n['title'][:24],
+                    float(1 + 2 * (out_counts[n['id']] + in_counts[n['id']]) + max(1, len((n.get('content') or '').split()) // 80)),
+                )
+                for n in visible
+            ]
+            tm_clicked = ui.treemap(
+                f'knowledge_treemap_{pid}',
+                tm_items,
+                width=ui.FILL,
+                height=215.0,
+                format='%.0f',
+            )
+            if 0 <= tm_clicked < len(visible):
+                _note_index = tm_clicked
 
         with ui.row(width=ui.FILL, gap=10, align=ui.Align.CENTER):
             _note_index = ui.select('linked_note_sel', [n['title'] for n in notes], _note_index, width=ui.GROW())

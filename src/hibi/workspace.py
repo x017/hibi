@@ -318,6 +318,65 @@ class Workspace:
                     unresolved.append((n['id'], target))
         return notes, edges, unresolved
 
+    def add_wiki_link(self, source_id: str, target_id: str) -> bool:
+        """Append a wiki-link from source note to target note (disambiguated by folder when needed)."""
+        if source_id == target_id:
+            return False
+        src = self.db.get_note(source_id)
+        dst = self.db.get_note(target_id)
+        if not src or not dst or src['project_id'] != dst['project_id']:
+            raise ValueError('Select two notes in the same project.')
+        notes, edges, _ = self.relationships(src['project_id'])
+        if (source_id, target_id) in edges:
+            return False
+        same_title = [
+            n for n in notes
+            if n['title'].casefold().removesuffix('.md') == dst['title'].casefold().removesuffix('.md')
+        ]
+        ref = f"{dst['folder']}/{dst['title']}" if len(same_title) > 1 else dst['title']
+        body = src['content'] or ''
+        sep = '' if not body else ('\n' if body.endswith('\n') else '\n\n')
+        self.db.update_note(source_id, content=f'{body}{sep}- [[{ref}]]\n')
+        return True
+
+    def remove_wiki_link(self, source_id: str, target_id: str) -> bool:
+        """Unlink target note from source note while preserving surrounding prose."""
+        src = self.db.get_note(source_id)
+        dst = self.db.get_note(target_id)
+        if not src or not dst:
+            return False
+        valid_keys = {
+            dst['title'].casefold().removesuffix('.md'),
+            f"{dst['folder']}/{dst['title']}".casefold().removesuffix('.md'),
+        }
+
+        def _strip_match(match: re.Match[str]) -> str:
+            inner = match.group(1)
+            target_part, *alias_part = inner.split('|', 1)
+            base = target_part.split('#', 1)[0].strip().casefold().removesuffix('.md')
+            if base not in valid_keys:
+                return match.group(0)
+            return alias_part[0].strip() if alias_part else target_part.split('#', 1)[0].strip()
+
+        # Only transform outside fenced/inline code spans.
+        parts = re.split(r'(```.*?```|~~~.*?~~~|`[^`]*`)', src['content'] or '', flags=re.S)
+        for idx in range(0, len(parts), 2):
+            # Remove standalone bullet lines `- [[Target]]` cleanly first, then inline links.
+            lines = []
+            for ln in parts[idx].splitlines(keepends=True):
+                m_line = re.match(r'^\s*[-*+]\s+\[\[([^\]\n]+)\]\]\s*\r?\n?$', ln)
+                if m_line:
+                    base = m_line.group(1).split('|', 1)[0].split('#', 1)[0].strip().casefold().removesuffix('.md')
+                    if base in valid_keys:
+                        continue
+                lines.append(re.sub(r'\[\[([^\]\n]+)\]\]', _strip_match, ln))
+            parts[idx] = ''.join(lines)
+        updated = ''.join(parts)
+        if updated == (src['content'] or ''):
+            return False
+        self.db.update_note(source_id, content=updated)
+        return True
+
     def import_folder(self, project_id: str, root: Path) -> tuple[int, int]:
         root = root.expanduser().resolve(strict=True)
         if not root.is_dir():

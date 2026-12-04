@@ -397,6 +397,75 @@ class DailyWorkspaceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 restore_snapshot(bogus, db_path)
 
+    def test_knowledge_graph_components_and_interactive_wiki_linking(self) -> None:
+        import hibi.views.workspace as ws_view
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "kg.db")
+            pid = db.add_project("kg-proj", tmp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+
+            n_a = db.add_note(
+                pid,
+                title="Vision 日々",
+                folder="Specs",
+                pinned=True,
+                content="# Vision\nKeep `[[VisionCode]]` untouched.\nSee [[Daily Flow|the daily flow]].\n",
+            )
+            n_b = db.add_note(pid, title="Daily Flow", folder="Specs", content="# Daily Flow\n- [ ] Step\n")
+            n_dup1 = db.add_note(pid, title="Index", folder="Alpha", content="# Alpha Index\n")
+            n_dup2 = db.add_note(pid, title="Index", folder="Beta", content="# Beta Index\n")
+
+            # Linking to a duplicate-titled note disambiguates by folder (`[[Beta/Index]]`) and is idempotent
+            self.assertTrue(state.workspace.add_wiki_link(n_a, n_dup2))
+            self.assertFalse(state.workspace.add_wiki_link(n_a, n_dup2))
+            self.assertIn("- [[Beta/Index]]", db.get_note(n_a)["content"])
+            _, edges, _ = state.workspace.relationships(pid)
+            self.assertIn((n_a, n_dup2), edges)
+
+            # Render all 3 native Knowledge Graph modes (Node Canvas, Flow Graph LTR & Top-Down, Sankey + Treemap)
+            state.current_view = "workspace"
+            state.workspace_tab = 2
+            app = ui.App("Knowledge Graph Modes", width=1360, height=900, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1360, 900, 1.0)
+                    for mode, td in [(0, False), (1, False), (1, True), (2, False)]:
+                        ws_view._graph_mode = mode
+                        ws_view._graph_top_down = td
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+                finally:
+                    ws_view._graph_mode = 0
+                    ws_view._graph_top_down = False
+                    pop_current_ui(tok)
+            finally:
+                app.close()
+
+            # Unlinking removes bullet wiki-links, unwraps inline alias links, and keeps code spans intact
+            self.assertTrue(state.workspace.remove_wiki_link(n_a, n_dup2))
+            self.assertTrue(state.workspace.remove_wiki_link(n_a, n_b))
+            updated = db.get_note(n_a)["content"]
+            self.assertNotIn("[[Beta/Index]]", updated)
+            self.assertIn("See the daily flow.", updated)
+            self.assertIn("`[[VisionCode]]`", updated)
+            _, edges_after, _ = state.workspace.relationships(pid)
+            self.assertEqual(edges_after, [])
+
+            # Also verify Mode 2 (Sankey + Treemap) renders cleanly when 0 wiki-link edges exist
+            app2 = ui.App("Knowledge Graph Zero Edges", width=1360, height=900, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                ws_view._graph_mode = 2
+                app2.run(lambda ctx: render_hibi(ctx, state, app=app2), max_frames=2)
+            finally:
+                ws_view._graph_mode = 0
+                app2.close()
+                db.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
