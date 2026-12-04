@@ -7,13 +7,16 @@ import nexa as ui
 from ..db import parse_iso_date
 from ..i18n import rtl_input, rtl_search, rtl_textarea, tr
 from ..state import HibiState, format_duration, hex_to_color
+from ..workspace import has_explicit_priority, parse_quick_add
 
 
-PRIORITIES = ["low", "medium", "high"]
+PRIORITIES = ["low", "medium", "high", "urgent"]
+PRIORITY_LABELS = ["Low", "Medium", "High", "Urgent"]
 PRIORITY_TONES = {
     "low": ui.Tone.NEUTRAL,
     "medium": ui.Tone.ACCENT,
-    "high": ui.Tone.DANGER,
+    "high": ui.Tone.WARNING,
+    "urgent": ui.Tone.DANGER,
 }
 
 KANBAN_COLS: list[tuple[str, str]] = [
@@ -186,7 +189,7 @@ def draw_tasks(state: HibiState) -> None:
                         _new_is_milestone = ui.chip(tr(state, "milestone"), _new_is_milestone)
                     col_labels_ui = [_kanban_col_label(state, k, lbl) for k, lbl in KANBAN_COLS]
                     _new_col_idx = ui.select("new_task_col", col_labels_ui, _new_col_idx, width=140)
-                    _new_prio_idx = ui.select("new_task_prio", ["Low", "Medium", "High"], _new_prio_idx, width=120)
+                    _new_prio_idx = ui.select("new_task_prio", PRIORITY_LABELS, _new_prio_idx, width=120)
 
                 with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER):
                     _new_cat = rtl_input("new_task_cat", _new_cat, placeholder="Category", width=160)
@@ -206,37 +209,49 @@ def draw_tasks(state: HibiState) -> None:
 
                     if ui.button(tr(state, "add_task"), icon=ui.Icon.CHECK, variant=ui.ButtonVariant.PRIMARY):
                         if _new_title.strip():
-                            chosen_tags = [tag for tag, sel in zip(all_tags, _new_tag_selected) if sel]
-                            if _new_is_milestone and "milestone" not in chosen_tags:
-                                chosen_tags.append("milestone")
-                            due_str = _ui_to_iso(_new_due_date) if _new_has_due else ""
-                            target_col = KANBAN_COLS[_new_col_idx][0] if 0 <= _new_col_idx < len(KANBAN_COLS) else "todo"
-                            starter_md = (
-                                f"### {_new_title.strip()}\n- [ ] Define scope\n- [ ] Implement & verify\n"
-                                if _new_is_milestone
-                                else ""
-                            )
-                            tid = state.db.add_task(
-                                pid,
-                                _new_title,
-                                priority=PRIORITIES[_new_prio_idx],
-                                due_date=due_str,
-                                category=_new_cat,
-                                col=target_col,
-                                tags=chosen_tags,
-                                description=starter_md,
-                                is_milestone=_new_is_milestone,
-                                milestone_label="Milestone" if _new_is_milestone else "",
-                            )
-                            _new_title = ""
-                            _new_is_milestone = False
-                            _new_tag_selected = [False] * len(all_tags)
-                            _show_creator_drawer = False
-                            tasks = state.db.list_tasks(pid)
-                            created = next((x for x in tasks if x["id"] == tid), None)
-                            if created:
-                                _load_inspector(created)
-                            state.notify("Task created", ui.Tone.SUCCESS)
+                            try:
+                                parsed = parse_quick_add(_new_title)
+                            except ValueError as exc:
+                                state.notify(str(exc), ui.Tone.WARNING)
+                                parsed = None
+                            if parsed is not None:
+                                chosen_tags = list(dict.fromkeys([
+                                    *(tag for tag, sel in zip(all_tags, _new_tag_selected) if sel),
+                                    *parsed["tags"],
+                                ]))
+                                for tg in parsed["tags"]:
+                                    state.db.add_tag(tg)
+                                if _new_is_milestone and "milestone" not in chosen_tags:
+                                    chosen_tags.append("milestone")
+                                due_str = parsed["due_date"] or (_ui_to_iso(_new_due_date) if _new_has_due else "")
+                                prio_val = parsed["priority"] if has_explicit_priority(_new_title) else PRIORITIES[_new_prio_idx]
+                                target_col = KANBAN_COLS[_new_col_idx][0] if 0 <= _new_col_idx < len(KANBAN_COLS) else "todo"
+                                starter_md = (
+                                    f"### {parsed['title']}\n- [ ] Define scope\n- [ ] Implement & verify\n"
+                                    if _new_is_milestone
+                                    else ""
+                                )
+                                tid = state.db.add_task(
+                                    pid,
+                                    parsed["title"],
+                                    priority=prio_val,
+                                    due_date=due_str,
+                                    category=_new_cat,
+                                    col=target_col,
+                                    tags=chosen_tags,
+                                    description=starter_md,
+                                    is_milestone=_new_is_milestone,
+                                    milestone_label="Milestone" if _new_is_milestone else "",
+                                )
+                                _new_title = ""
+                                _new_is_milestone = False
+                                _new_tag_selected = [False] * len(state.db.list_tags(pid))
+                                _show_creator_drawer = False
+                                tasks = state.db.list_tasks(pid)
+                                created = next((x for x in tasks if x["id"] == tid), None)
+                                if created:
+                                    _load_inspector(created)
+                                state.notify("Task created", ui.Tone.SUCCESS)
 
         if state.tasks_tab == 0:
             _draw_todo_and_inspector(state, tasks, all_tags)
@@ -353,6 +368,13 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                                 ui.muted(str(t["due_date"]))
                                             if chk is not None:
                                                 ui.muted(f"☑ {chk[0]}/{chk[1]}")
+                                            t_pref = state.workspace.preferences(tid)
+                                            t_act = state.workspace.actual_pomodoros(tid)
+                                            if t_pref["repeat"]:
+                                                ui.badge(f"↻ {t_pref['repeat']}", tone=ui.Tone.NEUTRAL)
+                                            if t_pref["estimate"] > 0 or t_act > 0:
+                                                est_lbl = f"{t_act}/{t_pref['estimate']}" if t_pref["estimate"] > 0 else str(t_act)
+                                                ui.badge(f"🍅 {est_lbl}", tone=ui.Tone.ACCENT)
                                             if live_secs > 0:
                                                 ui.badge(format_duration(live_secs), tone=ui.Tone.ACCENT)
 
@@ -460,7 +482,7 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                     with ui.column(gap=6, width=ui.GROW()):
                                         ui.muted("Priority")
                                         cur_p_idx = PRIORITIES.index(selected_task["priority"]) if selected_task["priority"] in PRIORITIES else 1
-                                        new_p_idx = ui.select("insp_prio", ["Low", "Medium", "High"], cur_p_idx, width=ui.FILL)
+                                        new_p_idx = ui.select("insp_prio", PRIORITY_LABELS, cur_p_idx, width=ui.FILL)
                                         if new_p_idx != cur_p_idx:
                                             state.db.update_task(tid, priority=PRIORITIES[new_p_idx])
 
@@ -555,6 +577,37 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                                     merged.append(clean_tg)
                                                 state.db.update_task(tid, tags=merged)
                                                 _insp_new_tag = ""
+
+                                ui.separator()
+
+                                # Rhythm, Pomodoro Estimate vs Actuals & Commit Links
+                                t_pref = state.workspace.preferences(tid)
+                                t_act = state.workspace.actual_pomodoros(tid)
+                                rep_opts = ["", "daily", "weekly"]
+                                rep_idx = rep_opts.index(t_pref["repeat"]) if t_pref["repeat"] in rep_opts else 0
+                                with ui.row(width=ui.FILL, gap=12, align=ui.Align.END):
+                                    with ui.column(gap=6, width=ui.GROW()):
+                                        ui.muted("Repeat Rhythm")
+                                        new_rep_idx = ui.segmented("insp_repeat_seg", ["Never", "Daily", "Weekly"], rep_idx)
+                                    with ui.column(gap=6, width=130):
+                                        ui.muted(f"Pomodoros ({t_act} done)")
+                                        new_est = ui.number("insp_pomo_est", float(t_pref["estimate"]), 0.0, 20.0, step=1.0, width=ui.FILL)
+                                    if rep_opts[new_rep_idx] != t_pref["repeat"] or int(new_est) != t_pref["estimate"]:
+                                        state.workspace.configure_task(tid, int(new_est), rep_opts[new_rep_idx])
+
+                                with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER, wrap=True):
+                                    ui.code(f"[task:{tid}]")
+                                    ui.copy_button("insp_copy_task_ref", f"[task:{tid}]")
+                                    linked_cms = state.workspace.linked_commits(tid, state.git_stats.recent_commits)
+                                    if linked_cms:
+                                        ui.badge(f"{len(linked_cms)} commit(s)", tone=ui.Tone.INFO)
+                                    ui.spacer()
+                                    if ui.button("To Note", icon=ui.Icon.FILE_TEXT, variant=ui.ButtonVariant.GHOST):
+                                        nid = state.workspace.task_to_note(tid)
+                                        state.selected_note_id = nid
+                                        state.current_view = "notes"
+                                for lc in linked_cms[:3]:
+                                    ui.muted(f"⎇ {lc.sha} · {lc.subject[:56]}")
 
                                 ui.separator()
 
@@ -709,19 +762,20 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
                             with ui.id_scope(f"kb_q_btns_{col_key}"):
                                 if ui.button("Add", icon=ui.Icon.PLUS, size=ui.ControlSize.SM, variant=ui.ButtonVariant.PRIMARY):
                                     if _kb_quick_title.strip():
-                                        tid = state.db.add_task(
-                                            pid,
-                                            _kb_quick_title.strip(),
-                                            priority=PRIORITIES[_new_prio_idx],
-                                            category=_new_cat,
-                                            col=col_key,
-                                        )
-                                        created = state.db.get_task(tid)
-                                        if created:
-                                            _load_inspector(created)
-                                        _kb_quick_title = ""
-                                        _kb_quick_col = ""
-                                        state.notify(f"Added to {col_label}", ui.Tone.SUCCESS)
+                                        try:
+                                            overrides = {"category": _new_cat, "col": col_key}
+                                            if not has_explicit_priority(_kb_quick_title):
+                                                overrides["priority"] = PRIORITIES[_new_prio_idx]
+                                            tid = state.workspace.quick_add(pid, _kb_quick_title.strip(), **overrides)
+                                        except ValueError as exc:
+                                            state.notify(str(exc), ui.Tone.WARNING)
+                                        else:
+                                            created = state.db.get_task(tid)
+                                            if created:
+                                                _load_inspector(created)
+                                            _kb_quick_title = ""
+                                            _kb_quick_col = ""
+                                            state.notify(f"Added to {col_label}", ui.Tone.SUCCESS)
                                 if ui.button("Cancel", size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
                                     _kb_quick_col = ""
                                     _kb_quick_title = ""
@@ -860,12 +914,19 @@ def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
         return
 
     today = date.today()
+    milestone_only = state.db.get_setting("timeline_milestones", "0") == "1"
+    only = ui.checkbox("Milestones only", milestone_only)
+    if only != milestone_only:
+        state.db.set_setting("timeline_milestones", "1" if only else "0")
+    if only:
+        tasks = [t for t in tasks if t["is_milestone"]]
     origin_py = today - timedelta(days=3)
     origin_ui = ui.Date(origin_py.year, origin_py.month, origin_py.day)
 
     gantt_items: list[ui.GanttTask] = []
     for t in tasks:
-        start_idx = int(t["start_offset_days"]) + 3
+        # Stored offsets become stale after midnight; actual dates are canonical.
+        start_idx = (parse_iso_date(t.get("start_date", ""), today) - origin_py).days
         dur = max(1, int(t["duration_days"]))
         end_idx = start_idx + dur
         prog = float(t["progress"]) / 100.0
@@ -898,7 +959,8 @@ def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
     for orig_t, upd in zip(tasks, updated_tasks):
         new_offset = int(upd.start) - 3
         new_dur = max(1, int(upd.end) - int(upd.start))
-        if new_offset != int(orig_t["start_offset_days"]) or new_dur != int(orig_t["duration_days"]):
+        old_offset = (parse_iso_date(orig_t.get("start_date", ""), today) - today).days
+        if new_offset != old_offset or new_dur != int(orig_t["duration_days"]):
             new_start_iso = (today + timedelta(days=new_offset)).isoformat()
             new_due_iso = (today + timedelta(days=new_offset + new_dur - 1)).isoformat()
             state.db.update_task(

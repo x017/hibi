@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import struct
 import weakref
 from typing import Any
@@ -97,6 +98,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "Git Workbench",
         "nav_notes": "Notes Studio",
         "nav_settings": "Settings",
+        "nav_workspace": "Daily Workspace",
         "pomo_timer": "Timer",
         "pomo_profile": "Focus Profile",
         "pomo_pick_task": "Pick a task to focus on",
@@ -215,6 +217,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "nav_git": "میزکار گیت",
         "nav_notes": "استودیو یادداشت",
         "nav_settings": "تنظیمات",
+        "nav_workspace": "فضای روزانه",
         "pomo_timer": "تایمر",
         "pomo_profile": "پروفایل",
         "pomo_pick_task": "یه تسک انتخاب کن",
@@ -344,6 +347,7 @@ class LocaleFontManager:
         self._rtl_font_checked: bool = False
         self._rtl_font_path: Any = None
         self._shaping_supported: bool = False
+        self._jp_font_loaded: bool = False
 
     def _ensure_font_info(self) -> None:
         if not self._rtl_font_checked:
@@ -357,6 +361,14 @@ class LocaleFontManager:
         return self._rtl_font_path.name if self._rtl_font_path is not None else "System default"
 
     @property
+    def jp_font_path(self) -> Path:
+        return Path(__file__).parent / "assets" / "NotoSansJP.ttf"
+
+    @property
+    def jp_font_loaded(self) -> bool:
+        return self._jp_font_loaded
+
+    @property
     def shaping_supported(self) -> bool:
         self._ensure_font_info()
         return self._shaping_supported
@@ -366,6 +378,18 @@ class LocaleFontManager:
             return
         self._ensure_font_info()
         if ctx not in self._applied_lang:
+            # Bundled static TrueType font, OFL licensed. Covers kana, kanji,
+            # and the 日々 wordmark without relying on fontconfig or downloads.
+            jp = self.jp_font_path
+            if jp.is_file():
+                try:
+                    fid = ctx.font_load_file(jp)
+                    if fid >= 0:
+                        self._jp_font_loaded = True
+                        for base_fid in (0, 1, 2, 3):
+                            ctx.font_add_fallback(base_fid, fid)
+                except Exception:
+                    pass
             if self._rtl_font_path is not None:
                 try:
                     fid = ctx.font_load_file(self._rtl_font_path)

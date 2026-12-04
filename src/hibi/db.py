@@ -130,6 +130,9 @@ class Database:
         self._init_schema()
         self._migrate_schema()
         self.ensure_personal_workspace()
+        from .workspace import SCHEMA
+        self.conn.executescript(SCHEMA)
+        self.conn.commit()
 
     def _commit(self) -> None:
         self.conn.commit()
@@ -220,6 +223,7 @@ class Database:
             self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}")
 
     def _migrate_schema(self) -> None:
+        self._ensure_column("tasks", "completed_at", "TEXT NOT NULL DEFAULT ''")
         self._ensure_column("tasks", "tags", "TEXT NOT NULL DEFAULT '[]'")
         self._ensure_column("tasks", "progress", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column("tasks", "is_milestone", "INTEGER NOT NULL DEFAULT 0")
@@ -519,7 +523,13 @@ class Database:
                 task_id,
             ),
         )
+        became_done = bool(cur["completed"]) and not bool(row["completed"])
+        if became_done or not cur["completed"]:
+            self.conn.execute("UPDATE tasks SET completed_at=? WHERE id=?", (now_iso() if cur["completed"] else '', task_id))
         self._commit()
+        if became_done:
+            from .workspace import Workspace
+            Workspace(self).on_complete(task_id)
 
     def toggle_task(self, task_id: str) -> None:
         row = self.conn.execute("SELECT completed, description, progress FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -931,6 +941,11 @@ class Database:
 
     def export_backup_json(self, target: Path) -> Path:
         payload = {
+            "schema_version": 2,
+            **{
+                table: [dict(r) for r in self.conn.execute(f"SELECT * FROM {table}")]
+                for table in ("task_preferences", "habits", "habit_checks", "checklist_links", "imported_files")
+            },
             "exported_at": now_iso(),
             "projects": self.list_projects(),
             "tasks": [dict(r) for r in self.conn.execute("SELECT * FROM tasks").fetchall()],

@@ -403,6 +403,9 @@ def draw_dashboard(state: HibiState) -> None:
                                     if 0 <= clicked_c < hm_days:
                                         _selected_date = _py_to_ui_date(hm_start_py + timedelta(days=clicked_c))
                                         _month_view_date = _selected_date
+                                        state.workspace_day = _ui_date_to_py(_selected_date).isoformat()
+                                        state.workspace_tab = 0
+                                        state.current_view = "workspace"
                                 else:
                                     ui.muted(
                                         "Personal workspace — no Git repository attached."
@@ -455,11 +458,18 @@ def draw_dashboard(state: HibiState) -> None:
                                 if 0 <= clicked_w < hm_days:
                                     _selected_date = _py_to_ui_date(hm_start_py + timedelta(days=clicked_w))
                                     _month_view_date = _selected_date
+                                    state.workspace_day = _ui_date_to_py(_selected_date).isoformat()
+                                    state.workspace_tab = 0
+                                    state.current_view = "workspace"
 
                         # Right Card: Connected Interactive Calendar + Selected Date Breakdown
                         with ui.card(id="dash_side_cal_card", width=316, pad=22, gap=14):
                             _selected_date = ui.calendar("dash_activity_cal", _selected_date)
                             sel_iso = _ui_date_to_py(_selected_date).isoformat()
+                            if ui.button("Day in review / Journal", icon=ui.Icon.NOTEBOOK_PEN):
+                                state.workspace_day = sel_iso
+                                state.workspace_tab = 0
+                                state.current_view = "workspace"
                             day_commits = gs.daily_commits.get(sel_iso, 0)
                             day_work_hrs = work_daily_map.get(sel_iso, 0.0)
                             due_on_day = [t for t in tasks if t.get("due_date") == sel_iso]

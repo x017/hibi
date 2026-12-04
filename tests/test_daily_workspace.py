@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import contextlib
+from datetime import date, timedelta
+import io
+from pathlib import Path
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nexa as ui
+from nexa._context_var import pop_current_ui, push_current_ui
+
+from hibi import cli
+from hibi.app import _build_commands, render_hibi
+from hibi.db import Database, PERSONAL_PROJECT_ID
+from hibi.git_info import GitCommit
+from hibi.i18n import locale_manager
+from hibi.integrations import fetch_pull_requests, github_repo, restore_snapshot, snapshot, sync_snapshot
+from hibi.state import HibiState
+from hibi.workspace import Workspace, commit_task_ids, parse_quick_add, wiki_targets
+
+
+class DailyWorkspaceTests(unittest.TestCase):
+    def test_japanese_bundled_font_and_headless_rendering(self) -> None:
+        jp_path = locale_manager.jp_font_path
+        self.assertTrue(jp_path.is_file(), "Bundled NotoSansJP.ttf must exist")
+        self.assertTrue((jp_path.parent / "OFL-NotoSansJP.txt").is_file(), "OFL license must ship with font")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "jp.db")
+            pid = db.add_project("hibi-jp", tmp, "https://github.com/x017/hibi")
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.workspace.quick_add(pid, "日本語のタスク tomorrow !high #jp")
+            state.workspace.add_habit(pid, "毎日の読書 · Read daily", "daily")
+            db.add_note(
+                pid,
+                title="日々ノート",
+                folder="Specs",
+                content="# 日々の記録\n\n日本語とEnglishとفارسیの混在テスト。\n",
+            )
+
+            app = ui.App("Hibi — 日々", width=1360, height=880, theme=ui.ThemeMode.DARK, headless=True)
+            try:
+                ctx = app.ui
+                tok = push_current_ui(ctx)
+                try:
+                    ctx.set_viewport(1360, 880, 1.0)
+                    for tab in range(4):
+                        state.current_view = "workspace"
+                        state.workspace_tab = tab
+                        ctx.begin_frame()
+                        render_hibi(ctx, state, app=app)
+                        ctx.end_frame()
+                    self.assertTrue(locale_manager.jp_font_loaded)
+                    m_logo = ctx.measure_text("日々", size=24.0, font=ui.FontRole.DISPLAY)
+                    m_kana = ctx.measure_text("日本語レンダリング", size=14.0, font=ui.FontRole.BODY)
+                    self.assertGreater(m_logo.width, 20.0)
+                    self.assertGreater(m_kana.width, 60.0)
+                finally:
+                    pop_current_ui(tok)
+                rgba, w, h = app.screenshot_rgba()
+                self.assertEqual((w, h), (1360, 880))
+                self.assertEqual(len(rgba), w * h * 4)
+            finally:
+                app.close()
+                db.conn.close()
+
+    def test_font_scale_persistence_and_command_palette(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "scale.db"
+            db = Database(db_path)
+            db.set_setting("font_scale", "9.5")  # out-of-range -> clamped to 1.6
+            state = HibiState(db=db)
+            self.assertAlmostEqual(state.font_scale, 1.6)
+
+            pid = db.add_project("scale-proj", tmp)
+            state.select_project(pid)
+            cmds, handlers = _build_commands(state)
+            reset_idx = next(i for i, c in enumerate(cmds) if "Reset Font Scale" in c.title)
+            inc_idx = next(i for i, c in enumerate(cmds) if "Increase Font Scale" in c.title)
+            handlers[reset_idx]()
+            self.assertAlmostEqual(state.font_scale, 1.0)
+            handlers[inc_idx]()
+            self.assertAlmostEqual(state.font_scale, 1.05)
+            self.assertEqual(db.get_setting("font_scale"), "1.05")
+            db.conn.close()
+
+    def test_parse_quick_add_deterministic_grammar(self) -> None:
+        ref = date(2026, 12, 1)  # Tuesday
+        p = parse_quick_add("Buy milk tomorrow !high #errand #home #errand", today=ref)
+        self.assertEqual(p["title"], "Buy milk")
+        self.assertEqual(p["due_date"], "2026-12-02")
+        self.assertEqual(p["priority"], "high")
+        self.assertEqual(p["tags"], ["errand", "home"])
+
+        # Same weekday -> 7 days ahead ("next tuesday")
+        p2 = parse_quick_add("Weekly planning next tuesday !urgent", today=ref)
+        self.assertEqual(p2["due_date"], "2026-12-08")
+        self.assertEqual(p2["priority"], "urgent")
+
+        p3 = parse_quick_add("Release candidate 2026-12-20", today=ref)
+        self.assertEqual(p3["due_date"], "2026-12-20")
+        self.assertEqual(p3["priority"], "medium")
+
+        with self.assertRaises(ValueError):
+            parse_quick_add("   !high #onlytags tomorrow   ", today=ref)
+        with self.assertRaises(ValueError):
+            parse_quick_add("Bad date 2026-02-30", today=ref)
+
+    def test_recurring_tasks_idempotence_and_pomodoro_actuals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "recur.db")
+            ws = Workspace(db)
+            pid = PERSONAL_PROJECT_ID
+            tid = db.add_task(
+                pid,
+                "Daily standup notes",
+                due_date=(date.today() - timedelta(days=2)).isoformat(),
+                description="- [ ] Yesterday\n- [ ] Today\n",
+                tags=["routine"],
+            )
+            ws.configure_task(tid, estimate=3, repeat="daily")
+
+            # Record 2 work pomodoros and 1 break session -> actual should be 2
+            db.record_pomodoro_session(pid, tid, "Daily standup notes", 1500, kind="work")
+            db.record_pomodoro_session(pid, tid, "Daily standup notes", 300, kind="short_break")
+            db.record_pomodoro_session(pid, tid, "Daily standup notes", 1500, kind="work")
+            self.assertEqual(ws.actual_pomodoros(tid), 2)
+
+            # Complete -> spawns exactly one future occurrence with reset checklist
+            db.toggle_task(tid)
+            pref = ws.preferences(tid)
+            next_id = pref["next_id"]
+            self.assertTrue(bool(next_id))
+            spawned = db.get_task(next_id)
+            assert spawned is not None
+            self.assertEqual(spawned["completed"], 0)
+            self.assertGreater(date.fromisoformat(spawned["due_date"]), date.today())
+            self.assertIn("- [ ] Yesterday", spawned["description"])
+            self.assertEqual(ws.preferences(next_id)["repeat"], "daily")
+            self.assertEqual(ws.preferences(next_id)["estimate"], 3)
+
+            # Reopen and complete again -> must NOT spawn a second copy!
+            count_before = len(db.list_tasks(pid))
+            db.toggle_task(tid)  # reopen
+            db.toggle_task(tid)  # complete again
+            self.assertEqual(len(db.list_tasks(pid)), count_before)
+            self.assertEqual(ws.preferences(tid)["next_id"], next_id)
+            db.conn.close()
+
+    def test_habits_daily_and_weekly_streaks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "habits.db")
+            ws = Workspace(db)
+            today = date.today()
+            hid = ws.add_habit(PERSONAL_PROJECT_ID, "Practice kanji", "daily")
+            # Backdate created_on so we can record multi-day history
+            db.conn.execute("UPDATE habits SET created_on=? WHERE id=?", ((today - timedelta(days=10)).isoformat(), hid))
+            db._commit()
+
+            ws.check_habit(hid, (today - timedelta(days=2)).isoformat())
+            ws.check_habit(hid, (today - timedelta(days=1)).isoformat())
+            habit = ws.habits(PERSONAL_PROJECT_ID)[0]
+
+            # Today still pending -> yesterday's 2-day streak is intact!
+            streak, done = ws.habit_stats(habit, today=today)
+            self.assertEqual((streak, done), (2, False))
+
+            # Check today -> 3-day streak, done=True
+            ws.check_habit(hid, today.isoformat())
+            self.assertEqual(ws.habit_stats(habit, today=today), (3, True))
+
+            # Toggle off today -> back to (2, False)
+            ws.check_habit(hid, today.isoformat())
+            self.assertEqual(ws.habit_stats(habit, today=today), (2, False))
+
+            # Future date rejected
+            with self.assertRaises(ValueError):
+                ws.check_habit(hid, (today + timedelta(days=1)).isoformat())
+            db.conn.close()
+
+    def test_journal_digest_hourly_heatmap_and_commit_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "review.db")
+            ws = Workspace(db)
+            pid = PERSONAL_PROJECT_ID
+            today = date.today()
+            tid = ws.quick_add(pid, "Implement journal review today !high #journal")
+            db.update_task(tid, completed=True)
+            db.add_task_work_seconds(pid, tid, 2100, work_date=today.isoformat())
+            db.record_pomodoro_session(pid, tid, "Implement journal review", 1500, kind="work", work_date=today.isoformat())
+
+            commits = [
+                GitCommit(
+                    sha="abc1234",
+                    full_sha="abc1234567890",
+                    author="Dev",
+                    date_iso=f"{today.isoformat()} 14:20:00",
+                    subject=f"feat: journal view [task:{tid}]",
+                )
+            ]
+            self.assertEqual(commit_task_ids(commits[0].subject), [tid])
+            self.assertEqual(len(ws.linked_commits(tid, commits)), 1)
+
+            grid = ws.hourly_activity(pid)
+            self.assertEqual(len(grid), 7)
+            self.assertEqual(len(grid[0]), 24)
+            self.assertAlmostEqual(sum(v for row in grid for v in row), 1.0, places=2)
+
+            nid = ws.save_review(pid, today, commits=commits)
+            note = db.get_note(nid)
+            assert note is not None
+            self.assertIn("Implement journal review", note["content"])
+            self.assertIn("abc1234", note["content"])
+
+            # User adds custom reflection -> repeated save_review MUST preserve it!
+            db.update_note(nid, content=note["content"] + "\nMy personal reflection.\n")
+            nid_again = ws.save_review(pid, today, commits=commits)
+            self.assertEqual(nid_again, nid)
+            self.assertIn("My personal reflection.", db.get_note(nid)["content"])
+
+            digest_id = ws.save_review(pid, today, weekly=True, commits=commits)
+            self.assertNotEqual(digest_id, nid)
+            self.assertIn("Weekly Digest", db.get_note(digest_id)["title"])
+            db.conn.close()
+
+    def test_wiki_links_vault_import_and_checklist_sync(self) -> None:
+        self.assertEqual(
+            wiki_targets("See [[Specs/Design#Goals|Design Doc]] and [[Roadmap]], ignore `[[CodeLink]]`.\n```\n[[Fenced]]\n```"),
+            ["Specs/Design", "Roadmap"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "obsidian_vault"
+            (vault / "Specs").mkdir(parents=True)
+            (vault / ".obsidian").mkdir()
+            (vault / ".obsidian" / "workspace.md").write_text("# Hidden", encoding="utf-8")
+            vault_file = vault / "Specs" / "design-doc.md"
+            original_vault_text = "# Design Doc\n\nLinks to [[Roadmap]] and [[Ambiguous]].\n- [ ] Build parser\n- [ ] Write tests\n"
+            vault_file.write_text(original_vault_text, encoding="utf-8")
+            (vault / "roadmap.md").write_text("# Roadmap\n\nBack to [[Specs/Design Doc|Design]].\n", encoding="utf-8")
+            # Symlink outside vault must be ignored
+            outside = Path(tmp) / "secret.md"
+            outside.write_text("# Secret\n", encoding="utf-8")
+            (vault / "escape.md").symlink_to(outside)
+
+            db = Database(Path(tmp) / "notes.db")
+            ws = Workspace(db)
+            pid = db.add_project("vault-proj", tmp)
+
+            added, skipped = ws.import_folder(pid, vault)
+            self.assertEqual((added, skipped), (2, 0))
+            # Re-importing skips already-imported files
+            self.assertEqual(ws.import_folder(pid, vault), (0, 2))
+
+            # Add two bare "Ambiguous" notes in different folders -> bare link stays unresolved
+            db.add_note(pid, title="Ambiguous", folder="A", content="One")
+            db.add_note(pid, title="Ambiguous", folder="B", content="Two")
+
+            notes, edges, unresolved = ws.relationships(pid)
+            by_title = {n["title"]: n for n in notes if n["title"] in ("Design Doc", "Roadmap")}
+            self.assertIn((by_title["Design Doc"]["id"], by_title["Roadmap"]["id"]), edges)
+            self.assertIn((by_title["Roadmap"]["id"], by_title["Design Doc"]["id"]), edges)
+            self.assertIn((by_title["Design Doc"]["id"], "Ambiguous"), unresolved)
+
+            # Checklist -> tasks is idempotent; completing a task syncs back to note without touching external vault file!
+            design_id = by_title["Design Doc"]["id"]
+            self.assertEqual(ws.checklist_to_tasks(design_id), 2)
+            self.assertEqual(ws.checklist_to_tasks(design_id), 0)
+
+            created_tasks = db.list_tasks(pid)
+            first_task = next(t for t in created_tasks if t["title"] == "Build parser")
+            db.update_task(first_task["id"], completed=True)
+            ws.sync_checklist(design_id)
+            synced_content = db.get_note(design_id)["content"]
+            self.assertIn("- [x] Build parser", synced_content)
+            self.assertIn("- [ ] Write tests", synced_content)
+            # External Obsidian vault file must remain 100% untouched
+            self.assertEqual(vault_file.read_text(encoding="utf-8"), original_vault_text)
+
+            # Task -> note conversion
+            task_note_id = ws.task_to_note(first_task["id"])
+            self.assertIn(first_task["id"], db.get_note(task_note_id)["content"])
+            db.conn.close()
+
+    def test_github_url_validation_and_async_pr_fetch(self) -> None:
+        self.assertEqual(github_repo("https://github.com/x017/hibi"), "x017/hibi")
+        self.assertEqual(github_repo("git@github.com:x017/hibi.git"), "x017/hibi")
+        with self.assertRaises(ValueError):
+            github_repo("https://gitlab.com/x017/hibi")
+        with self.assertRaises(ValueError):
+            github_repo("https://github.com/-flag/repo")
+
+        sample_json = json.dumps([
+            {
+                "number": 12,
+                "title": "feat: add Japanese fallback",
+                "url": "https://github.com/x017/hibi/pull/12",
+                "headRefName": "feat/jp",
+                "isDraft": False,
+                "statusCheckRollup": [{"name": "tests", "conclusion": "SUCCESS"}],
+            }
+        ])
+        with patch("hibi.integrations.run_command", return_value=sample_json) as mocked:
+            fut = fetch_pull_requests("https://github.com/x017/hibi")
+            data = json.loads(fut.result(timeout=5))
+            self.assertEqual(data[0]["number"], 12)
+            args_passed = mocked.call_args[0][0]
+            self.assertIn("--repo=x017/hibi", args_passed)
+
+    def test_cli_backup_sync_and_safe_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "hibi.db"
+
+            # CLI quick add, start, status, stop, journal, digest
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.main(["--db", str(db_path), "add", "Write docs tomorrow !high #docs"]), 0)
+            db = Database(db_path)
+            tasks = db.list_tasks(PERSONAL_PROJECT_ID)
+            self.assertEqual(len(tasks), 1)
+            tid = tasks[0]["id"]
+            db.conn.close()
+
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.main(["--db", str(db_path), "start", tid]), 0)
+                self.assertEqual(cli.main(["--db", str(db_path), "status"]), 0)
+                self.assertEqual(cli.main(["--db", str(db_path), "stop"]), 0)
+                self.assertEqual(cli.main(["--db", str(db_path), "journal"]), 0)
+                self.assertEqual(cli.main(["--db", str(db_path), "digest"]), 0)
+
+            db = Database(db_path)
+            self.assertGreaterEqual(db.get_task(tid)["work_seconds"], 1)
+
+            # Auto-backup retention
+            ws = Workspace(db)
+            self.assertIsNone(ws.automatic_backup())  # opt-in off by default
+            db.set_setting("auto_backup", "1")
+            bk_dir = db_path.parent / "backups"
+            bk_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(16):
+                (bk_dir / f"hibi-2026-01-{i + 1:02d}.sqlite3").write_bytes(b"old")
+            auto_path = ws.automatic_backup(keep=14)
+            self.assertIsNotNone(auto_path)
+            self.assertEqual(len(list(bk_dir.glob("hibi-????-??-??.sqlite3"))), 14)
+
+            # Private Git snapshot push & pull against a local bare remote
+            bare = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            pub_repo = root / "snap_pub"
+            subprocess.run(["git", "clone", str(bare), str(pub_repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pub_repo), "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", str(pub_repo), "config", "user.email", "t@hibi.local"], check=True)
+            # Initial commit so upstream tracking exists on main
+            (pub_repo / "README.md").write_text("Private snapshots\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(pub_repo), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(pub_repo), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(pub_repo), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            pushed = sync_snapshot(db, pub_repo, "push")
+            self.assertTrue(pushed.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(pushed.stat().st_mode), 0o600)
+
+            pull_repo = root / "snap_pull"
+            subprocess.run(["git", "clone", str(bare), str(pull_repo)], check=True, capture_output=True)
+            pulled = sync_snapshot(db, pull_repo, "pull")
+            self.assertTrue(pulled.is_file())
+            db.conn.close()
+
+            # Mutate local DB, then restore from pulled snapshot via CLI --yes
+            db2 = Database(db_path)
+            db2.add_task(PERSONAL_PROJECT_ID, "Temporary local-only task")
+            db2.conn.close()
+
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(cli.main(["--db", str(db_path), "restore", str(pulled), "--yes"]), 0)
+            self.assertTrue(Path(str(db_path) + ".before-restore").is_file())
+            restored_db = Database(db_path)
+            titles = [t["title"] for t in restored_db.list_tasks(PERSONAL_PROJECT_ID)]
+            self.assertIn("Write docs", titles)
+            self.assertNotIn("Temporary local-only task", titles)
+            restored_db.conn.close()
+
+            # Reject restoring non-Hibi SQLite file
+            bogus = root / "bogus.sqlite3"
+            with sqlite3.connect(bogus) as c:
+                c.execute("CREATE TABLE unrelated(x INT)")
+            with self.assertRaises(ValueError):
+                restore_snapshot(bogus, db_path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -81,10 +81,14 @@ def draw_settings(state: HibiState) -> None:
 
                         ui.separator()
 
-                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
                             with ui.column(gap=4, width=ui.GROW()):
                                 ui.label("Typography & Complex Script Engine")
-                                ui.muted("Cached at startup so opening Settings never rescans system font directories.")
+                                ui.muted("Bundled Noto Sans JP renders 日々 / 日本語 offline; RTL font discovery is cached at startup.")
+                            ui.badge(
+                                "JP Font: Noto Sans JP (日々)",
+                                tone=ui.Tone.SUCCESS if locale_manager.jp_font_loaded else ui.Tone.INFO,
+                            )
                             ui.badge(
                                 f"RTL Font: {locale_manager.rtl_font_name}",
                                 tone=ui.Tone.INFO,
@@ -135,6 +139,30 @@ def draw_settings(state: HibiState) -> None:
                                             selected=active,
                                         ):
                                             state.set_accent(ACCENT_KEYS[idx])
+
+                        ui.separator()
+
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=16):
+                            with ui.column(gap=4, width=ui.GROW()):
+                                ui.label("Interface Font Scale")
+                                ui.muted("Scale typography comfortably across all views (0.80x – 1.60x).")
+                            scale = ui.slider(
+                                "Font Scale",
+                                state.font_scale,
+                                0.8,
+                                1.6,
+                                step=0.05,
+                                show_value=True,
+                                format="%.2fx",
+                                width=240,
+                            )
+                            if abs(scale - state.font_scale) > 0.001:
+                                state.font_scale = round(scale, 2)
+                                state.db.set_setting("font_scale", str(state.font_scale))
+                            if abs(state.font_scale - 1.0) > 0.001:
+                                if ui.button("1.0x", variant=ui.ButtonVariant.GHOST):
+                                    state.font_scale = 1.0
+                                    state.db.set_setting("font_scale", "1.0")
 
                     with ui.card(width=ui.FILL, pad=24, gap=18):
                         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
@@ -290,3 +318,24 @@ def draw_settings(state: HibiState) -> None:
                                 _backup_picker_open = False
                             elif not bk_res.open:
                                 _backup_picker_open = False
+
+                        ui.separator()
+
+                        auto_bk = state.db.get_setting("auto_backup", "0") == "1"
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=16):
+                            with ui.column(gap=4, width=ui.GROW()):
+                                new_auto = ui.checkbox(
+                                    "Daily Automatic SQLite Snapshots (keep last 14)",
+                                    auto_bk,
+                                )
+                                if new_auto != auto_bk:
+                                    state.db.set_setting("auto_backup", "1" if new_auto else "0")
+                                ui.muted(f"Snapshot directory: {state.db.path.parent / 'backups'}")
+                            if ui.button("Snapshot SQLite Now", icon=ui.Icon.CHECK, variant=ui.ButtonVariant.SECONDARY):
+                                from datetime import date
+                                from ..integrations import snapshot
+                                out_sq = snapshot(
+                                    state.db,
+                                    state.db.path.parent / "backups" / f"manual-{date.today().isoformat()}.sqlite3",
+                                )
+                                state.notify(f"SQLite snapshot saved: {out_sq.name}", ui.Tone.SUCCESS)

@@ -15,6 +15,7 @@ from .views.pomodoro import draw_pomodoro
 from .views.settings import draw_settings
 from .views.startup import draw_startup
 from .views.tasks import draw_tasks
+from .views.workspace import draw_workspace
 
 
 NAV_KEYS: list[tuple[str, str, str]] = [
@@ -23,6 +24,7 @@ NAV_KEYS: list[tuple[str, str, str]] = [
     ("tasks", "nav_tasks", ui.Icon.CHECK),
     ("git", "nav_git", ui.Icon.GIT_BRANCH),
     ("notes", "nav_notes", ui.Icon.FILE_TEXT),
+    ("workspace", "nav_workspace", ui.Icon.NOTEBOOK_PEN),
     ("settings", "nav_settings", ui.Icon.SETTINGS),
 ]
 
@@ -36,6 +38,31 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
         handlers.append(fn)
 
     if state.active_project:
+        add(
+            "Daily Workspace: Day in Review & Journal",
+            "Navigation",
+            ui.Icon.NOTEBOOK_PEN,
+            lambda: (setattr(state, "current_view", "workspace"), setattr(state, "workspace_tab", 0)),
+            "Ctrl+7",
+        )
+        add(
+            "Daily Workspace: Habits & Task Rhythms",
+            "Navigation",
+            ui.Icon.NOTEBOOK_PEN,
+            lambda: (setattr(state, "current_view", "workspace"), setattr(state, "workspace_tab", 1)),
+        )
+        add(
+            "Daily Workspace: Linked Knowledge & Vault Import",
+            "Navigation",
+            ui.Icon.NOTEBOOK_PEN,
+            lambda: (setattr(state, "current_view", "workspace"), setattr(state, "workspace_tab", 2)),
+        )
+        add(
+            "Daily Workspace: GitHub PRs & Backups",
+            "Navigation",
+            ui.Icon.NOTEBOOK_PEN,
+            lambda: (setattr(state, "current_view", "workspace"), setattr(state, "workspace_tab", 3)),
+        )
         add("Go to Dashboard", "Navigation", ui.Icon.HOUSE, lambda: setattr(state, "current_view", "dashboard"), "Ctrl+1")
         add(
             "Go to Pomodoro Timer",
@@ -212,6 +239,29 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
         ui.Icon.SUN,
         lambda: state.set_theme("light" if state.theme != "light" else "dark"),
     )
+    def _set_scale(delta: Optional[float]) -> None:
+        new_scale = 1.0 if delta is None else round(max(0.8, min(1.6, state.font_scale + delta)), 2)
+        state.font_scale = new_scale
+        state.db.set_setting("font_scale", str(new_scale))
+
+    add(
+        "Increase Font Scale (+5%)",
+        "Preferences",
+        ui.Icon.PLUS,
+        lambda: _set_scale(0.05),
+    )
+    add(
+        "Decrease Font Scale (-5%)",
+        "Preferences",
+        ui.Icon.MINUS,
+        lambda: _set_scale(-0.05),
+    )
+    add(
+        "Reset Font Scale (1.00x)",
+        "Preferences",
+        ui.Icon.ROTATE_CCW,
+        lambda: _set_scale(None),
+    )
     add(
         "Toggle Fullscreen (F11)",
         "Preferences",
@@ -251,6 +301,7 @@ def _handle_global_shortcuts(ctx: ui.UI, state: HibiState, app: Optional[ui.App]
             (ui.Key.NUM_4, "notes"),
             (ui.Key.NUM_5, "settings"),
             (ui.Key.NUM_6, "pomodoro"),
+            (ui.Key.NUM_7, "workspace"),
         ]
         for key_code, view_key in tab_keys:
             if ctx.shortcut(ui.Mod.PRIMARY, key_code) or ctx.shortcut(ui.Mod.CTRL, key_code):
@@ -433,9 +484,9 @@ def _x11_toggle_fullscreen(xid: int) -> bool:
     x11.XDefaultRootWindow.restype = ctypes.c_ulong
     x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
     x11.XInternAtom.restype = ctypes.c_ulong
-    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_bool]
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
     x11.XSendEvent.restype = ctypes.c_int
-    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_bool, ctypes.c_long, ctypes.c_void_p]
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
     x11.XFlush.argtypes = [ctypes.c_void_p]
     x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
 
@@ -444,39 +495,43 @@ def _x11_toggle_fullscreen(xid: int) -> bool:
         return False
     try:
         root = x11.XDefaultRootWindow(dpy)
-        wm_state = x11.XInternAtom(dpy, b"_NET_WM_STATE", False)
-        fs = x11.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", False)
+        wm_state = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        fs = x11.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
         if not wm_state or not fs:
             return False
 
-        # XEvent is 192 bytes on 64-bit Linux; XSendEvent memcpys the whole
-        # union, so the client-message struct is padded to that size.
+        # Match Xlib's `union _XEvent` (24 longs = 192 bytes on LP64).
         class XClientMessageEvent(ctypes.Structure):
             _fields_ = [
                 ("type", ctypes.c_int),
                 ("serial", ctypes.c_ulong),
-                ("send_event", ctypes.c_bool),
+                ("send_event", ctypes.c_int),
                 ("display", ctypes.c_void_p),
                 ("window", ctypes.c_ulong),
                 ("message_type", ctypes.c_ulong),
                 ("format", ctypes.c_int),
-                ("data", ctypes.c_ulong * 5),
-                ("_pad", ctypes.c_ubyte * 104),
+                ("data", ctypes.c_long * 5),
             ]
 
-        ev = XClientMessageEvent()
+        class XEvent(ctypes.Union):
+            _fields_ = [
+                ("xclient", XClientMessageEvent),
+                ("pad", ctypes.c_long * 24),
+            ]
+
+        ev = XEvent()
         ctypes.memset(ctypes.byref(ev), 0, ctypes.sizeof(ev))
-        ev.type = 33  # ClientMessage
-        ev.send_event = True
-        ev.display = dpy
-        ev.window = ctypes.c_ulong(xid)
-        ev.message_type = wm_state
-        ev.format = 32
-        # data.l: action 2 = toggle, _NET_WM_STATE, _NET_WM_STATE_FULLSCREEN, 0, source 1 = application
-        ev.data = (ctypes.c_ulong * 5)(2, wm_state, fs, 0, 1)
+        ev.xclient.type = 33  # ClientMessage
+        ev.xclient.send_event = 1
+        ev.xclient.display = dpy
+        ev.xclient.window = ctypes.c_ulong(xid)
+        ev.xclient.message_type = wm_state
+        ev.xclient.format = 32
+        # EWMH _NET_WM_STATE data.l: action 2 = toggle, prop1 = fullscreen, prop2 = 0, source 1 = app, 0
+        ev.xclient.data = (ctypes.c_long * 5)(2, int(fs), 0, 1, 0)
         SUBSTRUCTURE_REDIRECT = 1 << 20
         SUBSTRUCTURE_NOTIFY = 1 << 19
-        ok = bool(x11.XSendEvent(dpy, root, False, SUBSTRUCTURE_REDIRECT | SUBSTRUCTURE_NOTIFY, ctypes.byref(ev)))
+        ok = bool(x11.XSendEvent(dpy, root, 0, SUBSTRUCTURE_REDIRECT | SUBSTRUCTURE_NOTIFY, ctypes.byref(ev)))
         x11.XFlush(dpy)
         return ok
     finally:
@@ -617,6 +672,23 @@ _POMODORUS_MONO: dict[ui.Token, ui.Color] = {
 def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
     """Render one frame of Hibi into ``ctx``."""
     locale_manager.sync(ctx, state.language)
+    ctx.set_font_scale(state.font_scale)
+    # Capture/CLI run in other processes: invalidate cached rows when SQLite
+    # reports an external commit. Throttled, including daily backup checks.
+    now = time.monotonic()
+    if now >= getattr(state, '_next_external_check', 0):
+        state._next_external_check = now + 2
+        version = state.db.conn.execute('PRAGMA data_version').fetchone()[0]
+        if version != getattr(state, '_external_version', version):
+            state.db._cache.clear()
+            state.db.revision += 1
+        state._external_version = version
+        try:
+            state.workspace.automatic_backup()
+        except (OSError, RuntimeError) as exc:
+            state.notify(f'Automatic backup failed: {exc}', ui.Tone.WARNING)
+    if app is not None:
+        ctx.request_wakeup(2.0)
 
     has_native_app = app is not None and getattr(app, "_app", None) is not None
     # While a Pomodoro session is live the whole app adopts the Pomodorus
@@ -683,6 +755,8 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
                     draw_git_view(state)
                 elif state.current_view == "notes":
                     draw_notes(state)
+                elif state.current_view == "workspace":
+                    draw_workspace(state)
                 elif state.current_view == "settings":
                     draw_settings(state)
                 else:

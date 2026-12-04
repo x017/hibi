@@ -51,6 +51,7 @@ _commit_summary: str = ""
 _commit_body: str = ""
 _commit_amend: bool = False
 _show_commit_body: bool = False
+_commit_task_idx: int = 0
 
 _new_branch_name: str = ""
 _new_tag_name: str = ""
@@ -233,7 +234,7 @@ def draw_git_view(state: HibiState) -> None:
 def _draw_changes_and_branches_tab(state: HibiState, repo_path: str) -> None:
     global _lazy_subpane, _diff_side_by_side
     global _diff_kind, _diff_path, _diff_stash_ref
-    global _commit_summary, _commit_body, _commit_amend, _show_commit_body
+    global _commit_summary, _commit_body, _commit_amend, _show_commit_body, _commit_task_idx
     global _new_branch_name, _new_tag_name, _new_stash_msg, _stash_untracked
 
     gs = state.git_stats
@@ -387,6 +388,22 @@ def _draw_changes_and_branches_tab(state: HibiState, repo_path: str) -> None:
                             width=ui.FILL,
                             height=72.0,
                         )
+                    proj_tasks = [t for t in state.db.list_tasks(state.active_project_id) if not t["completed"]]
+                    if proj_tasks:
+                        _commit_task_idx = min(max(0, _commit_task_idx), len(proj_tasks) - 1)
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            _commit_task_idx = ui.select(
+                                "lazy_commit_task_sel",
+                                [t["title"][:34] for t in proj_tasks],
+                                _commit_task_idx,
+                                width=ui.GROW(),
+                            )
+                            chosen_tid = proj_tasks[_commit_task_idx]["id"]
+                            if ui.button("Link [task]", icon=ui.Icon.LINK, size=ui.ControlSize.SM, variant=ui.ButtonVariant.OUTLINE):
+                                marker = f"[task:{chosen_tid}]"
+                                if marker not in _commit_summary:
+                                    sep = " " if _commit_summary and not _commit_summary.endswith(" ") else ""
+                                    _commit_summary = f"{_commit_summary}{sep}{marker}"
                     with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
                         _commit_amend = ui.checkbox("Amend previous", _commit_amend)
                         ui.spacer()
@@ -694,8 +711,17 @@ def _draw_commit_log_tab(state: HibiState, repo_path: str) -> None:
                     ui.segmented("cg_diff_mode", ["Split", "Inline"], mode_idx) == 0
                 )
 
-            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, wrap=True):
                 ui.muted(f"{sel_cm.author} · {sel_cm.date_iso} · {len(changed)} file(s) changed")
+                from ..workspace import commit_task_ids
+                for ref_tid in commit_task_ids(sel_cm.subject):
+                    linked_t = state.db.get_task(ref_tid)
+                    lbl = f"Task: {linked_t['title'][:24]}" if linked_t else f"[task:{ref_tid[:8]}]"
+                    with ui.id_scope(f"cg_tref_{sel_cm.sha}_{ref_tid}"):
+                        if ui.button(lbl, icon=ui.Icon.CHECK, size=ui.ControlSize.SM, variant=ui.ButtonVariant.SECONDARY):
+                            state.selected_task_id = ref_tid
+                            state.tasks_tab = 0
+                            state.current_view = "tasks"
                 ui.spacer()
                 with ui.id_scope(f"cg_act_{sel_cm.sha}"):
                     if ui.button("Cherry-pick", variant=ui.ButtonVariant.OUTLINE):

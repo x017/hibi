@@ -700,11 +700,15 @@ def _draw_task_picker_dialog(state: HibiState, pid: str, pal: _PomoPalette) -> N
                     variant="primary",
                     disabled=not _picker_new_title.strip(),
                 ):
-                    tid = state.db.add_task(pid, _picker_new_title.strip(), priority="medium")
-                    state.pomo_task_id = tid
-                    _picker_new_title = ""
-                    _picker_creating = False
-                    _picker_open = False
+                    try:
+                        tid = state.workspace.quick_add(pid, _picker_new_title.strip())
+                    except ValueError as exc:
+                        state.notify(str(exc), ui.Tone.WARNING)
+                    else:
+                        state.pomo_task_id = tid
+                        _picker_new_title = ""
+                        _picker_creating = False
+                        _picker_open = False
 
                 if _sharp_button(
                     "pomo_pk_cancel_new",

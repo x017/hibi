@@ -74,6 +74,10 @@ class HibiState:
     timer: WorkTimer = field(default_factory=WorkTimer)
     pomodoro: PomodoroEngine = field(init=False)
 
+    workspace_day: str = ""
+    workspace_tab: int = 0
+    font_scale: float = 1.0
+
     # Sub-view navigation targets (addressable from Command Palette)
     pomo_tab: int = 0            # 0=Pomodoro Stage, 1=Focus Profile
     pomo_task_id: str = ""       # Selected task ID on Pomodoro Start Screen
@@ -90,6 +94,12 @@ class HibiState:
     pending_toast: Optional[tuple[str, ui.Tone]] = None
 
     def __post_init__(self) -> None:
+        from .workspace import Workspace
+        self.workspace = Workspace(self.db)
+        try:
+            self.font_scale = max(0.8, min(1.6, float(self.db.get_setting("font_scale", "1.0"))))
+        except ValueError:
+            self.font_scale = 1.0
         self.pomodoro = PomodoroEngine(self.db)
         self.theme = self.db.get_setting("theme", "dark")
         self.accent = self.db.get_setting("accent", "blue")

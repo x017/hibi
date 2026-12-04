@@ -41,6 +41,7 @@ NOTE_TEMPLATES: list[tuple[str, str, str, list[str]]] = [
 
 _open_tab_ids: list[str] = []
 _loaded_note_id: str = ""
+_loaded_updated_at: str = ""
 _loaded_proj_id: str = ""
 
 _buf_title: str = ""
@@ -72,8 +73,9 @@ def _sync_flags(flags: list[bool], n: int) -> list[bool]:
 
 
 def _load_note_into_buffer(note: dict) -> None:
-    global _loaded_note_id, _buf_title, _buf_folder, _buf_content, _dirty, _last_saved_label
+    global _loaded_note_id, _loaded_updated_at, _buf_title, _buf_folder, _buf_content, _dirty, _last_saved_label
     _loaded_note_id = note["id"]
+    _loaded_updated_at = note["updated_at"]
     _buf_title = note["title"]
     _buf_folder = note["folder"]
     _buf_content = note["content"]
@@ -84,7 +86,7 @@ def _load_note_into_buffer(note: dict) -> None:
 
 
 def _flush_save(state: HibiState, sync_disk: bool = False) -> None:
-    global _dirty, _last_saved_label
+    global _dirty, _last_saved_label, _loaded_updated_at
     if not _loaded_note_id:
         return
     state.db.update_note(
@@ -94,6 +96,9 @@ def _flush_save(state: HibiState, sync_disk: bool = False) -> None:
         content=_buf_content,
     )
     _dirty = False
+    refreshed = state.db.get_note(_loaded_note_id)
+    if refreshed:
+        _loaded_updated_at = refreshed["updated_at"]
     ts = datetime.now().strftime("%H:%M:%S")
     if sync_disk:
         try:
@@ -168,6 +173,8 @@ def draw_notes(state: HibiState) -> None:
         state.selected_note_id = ""
     elif (not _loaded_note_id or _loaded_note_id not in notes_by_id) and notes:
         _load_note_into_buffer(notes[0])
+    elif _loaded_note_id in notes_by_id and not _dirty and notes_by_id[_loaded_note_id]["updated_at"] != _loaded_updated_at:
+        _load_note_into_buffer(notes_by_id[_loaded_note_id])
 
     if state.trigger_save_note:
         state.trigger_save_note = False
@@ -510,7 +517,7 @@ def draw_notes(state: HibiState) -> None:
                         if not note_deleted:
                             note_chk = compute_markdown_checklist(_buf_content)
                             if note_chk is not None:
-                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
                                     ui.muted(f"Checklist ({note_chk[0]}/{note_chk[1]}):")
                                     ui.progress(
                                         note_chk[2] / 100.0,
@@ -518,6 +525,30 @@ def draw_notes(state: HibiState) -> None:
                                         show_value=True,
                                         tone=ui.Tone.SUCCESS if note_chk[2] >= 100 else ui.Tone.ACCENT,
                                     )
+                                    if ui.button("→ Tasks", icon=ui.Icon.PLUS, size=ui.ControlSize.SM, variant=ui.ButtonVariant.OUTLINE):
+                                        if _dirty:
+                                            _flush_save(state)
+                                        made = state.workspace.checklist_to_tasks(_loaded_note_id)
+                                        state.notify(f"Created {made} task(s) from checklist", ui.Tone.SUCCESS)
+                                    if ui.button("Sync Status", icon=ui.Icon.REFRESH_CW, size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
+                                        if _dirty:
+                                            _flush_save(state)
+                                        state.workspace.sync_checklist(_loaded_note_id)
+                                        fresh_n = state.db.get_note(_loaded_note_id)
+                                        if fresh_n:
+                                            _load_note_into_buffer(fresh_n)
+                                        state.notify("Checklist synced from linked tasks", ui.Tone.SUCCESS)
+
+                            # Backlinks use the saved document; flush edits before navigation.
+                            from .workspace import draw_note_links
+                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                                with ui.column(width=ui.GROW()):
+                                    draw_note_links(state, _loaded_note_id)
+                                if ui.button("Knowledge Map", icon=ui.Icon.NOTEBOOK_PEN, size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
+                                    if _dirty:
+                                        _flush_save(state)
+                                    state.workspace_tab = 2
+                                    state.current_view = "workspace"
 
                             # 4) Editor / Split / Reader Body (Clean Open Gap — No ui.split Divider Line!)
                             vh = float(get_current_ui().viewport_size.y)
