@@ -1381,6 +1381,89 @@ class LazyGitFullRouteTests(unittest.TestCase):
             ok, _ = git_remote_remove(rp, "origin")
             self.assertTrue(ok)
 
+    def test_async_git_pull_push_animation_and_cancel(self) -> None:
+        import time
+        from hibi.git_info import GitAsyncJob, git_remote_add
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / "origin.git"
+            bare.mkdir()
+            subprocess.run(["git", "-C", str(bare), "init", "--bare", "-b", "main"], check=True, capture_output=True)
+
+            repo_a = Path(tmp) / "repo_a"
+            self._init_repo(repo_a)
+            git_remote_add(str(repo_a), "origin", str(bare))
+            (repo_a / "app.py").write_text("v = 1\n", encoding="utf-8")
+            git_stage_file(str(repo_a), "app.py")
+            git_commit(str(repo_a), "feat: v1")
+
+            db = Database(Path(tmp) / "async_git.db")
+            pid = db.add_project("async-git", str(repo_a))
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "git"
+
+            # Verify animated transfer banner & sidebar pill render cleanly while job is in-flight
+            fake_job = GitAsyncJob(
+                kind="push",
+                project_id=pid,
+                repo_path=str(repo_a),
+                title="Pushing to remote",
+                stage_text="Writing objects: 64% (9/14)",
+                progress=0.64,
+            )
+            state.git_job = fake_job
+            app = ui.App("Async Transfer Animation", width=1400, height=880, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                fake_job.cancel()
+                self.assertTrue(fake_job.cancelled)
+            finally:
+                state.git_job = None
+                app.close()
+
+            # Real non-blocking push_upstream -> completes in background and updates state.git_stats
+            t0 = time.perf_counter()
+            started = state.start_git_op("push_upstream", upstream_branch="main")
+            elapsed_start_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(started)
+            self.assertLess(elapsed_start_ms, 50.0)
+            self.assertFalse(state.start_git_op("pull"))  # Concurrent network op blocked while busy
+
+            deadline = time.monotonic() + 10.0
+            while state.git_job is not None and time.monotonic() < deadline:
+                state.poll_git_job()
+                time.sleep(0.02)
+            self.assertIsNone(state.git_job)
+            self.assertIsNotNone(state.git_last_sync)
+            assert state.git_last_sync is not None
+            self.assertTrue(state.git_last_sync[1])
+
+            # Commit from clone B into bare origin, then non-blocking pull into repo_a!
+            repo_b = Path(tmp) / "repo_b"
+            subprocess.run(["git", "clone", str(bare), str(repo_b)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_b), "config", "user.name", "Bob"], check=True)
+            subprocess.run(["git", "-C", str(repo_b), "config", "user.email", "bob@hibi.local"], check=True)
+            (repo_b / "app.py").write_text("v = 2\n", encoding="utf-8")
+            git_stage_file(str(repo_b), "app.py")
+            git_commit(str(repo_b), "feat: v2 from remote")
+            subprocess.run(["git", "-C", str(repo_b), "push"], check=True, capture_output=True)
+
+            self.assertTrue(state.start_git_op("pull"))
+            deadline = time.monotonic() + 10.0
+            while state.git_job is not None and time.monotonic() < deadline:
+                state.poll_git_job()
+                time.sleep(0.02)
+            self.assertEqual(state.git_stats.recent_commits[0].subject, "feat: v2 from remote")
+
+            # Render post-completion banner too
+            app2 = ui.App("Sync Done Banner", width=1400, height=880, headless=True)
+            try:
+                app2.run(lambda ctx: render_hibi(ctx, state, app=app2), max_frames=2)
+            finally:
+                app2.close()
+                db.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

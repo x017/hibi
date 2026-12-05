@@ -5,10 +5,12 @@ from datetime import date, timedelta
 import hashlib
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Optional
 
@@ -260,9 +262,10 @@ def _run_git(
     extra_env: Optional[dict[str, str]] = None,
 ) -> tuple[int, str, str]:
     try:
-        env = None
+        env = dict(os.environ)
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env.setdefault("GCM_INTERACTIVE", "never")
         if extra_env:
-            env = dict(os.environ)
             env.update(extra_env)
         res = subprocess.run(
             ["git", "-C", repo_path, *args],
@@ -1667,6 +1670,275 @@ def git_pull(repo_path: str, rebase: bool = False) -> tuple[bool, str]:
     invalidate_git_cache()
     msg = (out.strip() or err.strip() or "Pulled from remote").splitlines()[-1]
     return (code == 0), msg
+
+
+_PROGRESS_PCT_RE = re.compile(r"(\d{1,3})%")
+
+
+@dataclass
+class GitAsyncJob:
+    """Non-blocking background Git network/refresh job with live progress streaming."""
+
+    kind: str               # "fetch" | "pull" | "push" | "force_push" | "push_upstream" | "refresh"
+    project_id: str
+    repo_path: str
+    title: str
+    command_display: str = ""
+    started_at: float = field(default_factory=time.monotonic)
+    stage_text: str = "Connecting to remote…"
+    progress: Optional[float] = None
+    done: bool = False
+    cancelled: bool = False
+    ok: bool = False
+    message: str = ""
+    log_output: str = ""
+    fresh_stats: Optional[GitStats] = None
+    _proc: Optional[subprocess.Popen[bytes]] = field(default=None, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _thread: Optional[threading.Thread] = field(default=None, repr=False)
+
+    def is_done(self) -> bool:
+        with self._lock:
+            return self.done
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "kind": self.kind,
+                "project_id": self.project_id,
+                "repo_path": self.repo_path,
+                "title": self.title,
+                "command_display": self.command_display,
+                "elapsed": max(0.0, time.monotonic() - self.started_at),
+                "stage_text": self.stage_text,
+                "progress": self.progress,
+                "done": self.done,
+                "cancelled": self.cancelled,
+                "ok": self.ok,
+                "message": self.message,
+                "log_output": self.log_output,
+                "fresh_stats": self.fresh_stats,
+            }
+
+    def cancel(self) -> None:
+        with self._lock:
+            if self.done:
+                return
+            self.cancelled = True
+            self.stage_text = "Cancelling…"
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
+def start_git_async_job(
+    kind: str,
+    project_id: str,
+    repo_path: str,
+    *,
+    rebase: bool = False,
+    upstream_branch: str = "",
+    timeout: float = 60.0,
+) -> GitAsyncJob:
+    """Spawn a background thread for Fetch / Pull / Push / Refresh so the UI never freezes."""
+    if kind == "fetch":
+        git_args = ["fetch", "--all", "--prune", "--progress"]
+        title = "Fetching remotes"
+        init_stage = "Contacting remote repositories…"
+        fallback_msg = "Fetched remotes"
+    elif kind == "pull":
+        git_args = ["pull", "--rebase", "--progress"] if rebase else ["pull", "--progress"]
+        title = "Pulling (rebase)" if rebase else "Pulling from remote"
+        init_stage = "Fetching & integrating remote commits…"
+        fallback_msg = "Pulled from remote"
+    elif kind == "push":
+        git_args = ["push", "--progress"]
+        title = "Pushing to remote"
+        init_stage = "Negotiating refs & uploading objects…"
+        fallback_msg = "Pushed to remote"
+    elif kind == "force_push":
+        git_args = ["push", "--force-with-lease", "--progress"]
+        title = "Force-pushing (with lease)"
+        init_stage = "Verifying remote lease & uploading…"
+        fallback_msg = "Force-pushed with lease"
+    elif kind == "push_upstream":
+        br = upstream_branch.strip() or "HEAD"
+        git_args = ["push", "-u", "origin", br, "--progress"]
+        title = f"Pushing -u origin/{br}"
+        init_stage = f"Publishing branch {br} to origin…"
+        fallback_msg = f"Published {br} to origin"
+    else:
+        git_args = []
+        title = "Refreshing Git workspace"
+        init_stage = "Scanning working tree, branches & commit graph…"
+        fallback_msg = "Git status refreshed"
+
+    cmd_disp = f"git {' '.join(git_args)}" if git_args else "git status & log scan"
+    job = GitAsyncJob(
+        kind=kind,
+        project_id=project_id,
+        repo_path=repo_path,
+        title=title,
+        command_display=cmd_disp,
+        stage_text=init_stage,
+    )
+
+    def _consume_stream(pipe: Optional[Any], collector: list[str], update_stage: bool) -> None:
+        if pipe is None:
+            return
+        fd = pipe.fileno()
+        pending = ""
+        try:
+            while True:
+                chunk = os.read(fd, 512)
+                if not chunk:
+                    break
+                pending += chunk.decode("utf-8", errors="replace")
+                while True:
+                    r_pos = pending.find("\r")
+                    n_pos = pending.find("\n")
+                    if r_pos == -1 and n_pos == -1:
+                        break
+                    cut = r_pos if (r_pos != -1 and (n_pos == -1 or r_pos < n_pos)) else n_pos
+                    sep = pending[cut]
+                    seg = pending[:cut].strip()
+                    pending = pending[cut + 1 :]
+                    if not seg:
+                        continue
+                    if sep == "\n":
+                        collector.append(seg)
+                    if update_stage:
+                        m = _PROGRESS_PCT_RE.search(seg)
+                        with job._lock:
+                            if not job.cancelled:
+                                job.stage_text = seg[:84]
+                                if m:
+                                    job.progress = min(1.0, max(0.0, int(m.group(1)) / 100.0))
+        except OSError:
+            pass
+        finally:
+            rem = pending.strip()
+            if rem:
+                collector.append(rem)
+            try:
+                pipe.close()
+            except OSError:
+                pass
+
+    def _worker() -> None:
+        if kind == "refresh":
+            try:
+                fresh = inspect_repo(repo_path)
+                with job._lock:
+                    job.fresh_stats = fresh
+                    job.ok = True
+                    job.message = fallback_msg
+                    job.done = True
+            except Exception as exc:
+                with job._lock:
+                    job.ok = False
+                    job.message = str(exc)
+                    job.done = True
+            return
+
+        env = dict(os.environ)
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env.setdefault("GCM_INTERACTIVE", "never")
+        env["GIT_EDITOR"] = "true"
+
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        timed_out = False
+        code = 1
+
+        try:
+            proc = subprocess.Popen(
+                ["git", "-C", repo_path, *git_args],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            with job._lock:
+                job._proc = proc
+                if job.cancelled:
+                    proc.terminate()
+
+            t_out = threading.Thread(target=_consume_stream, args=(proc.stdout, stdout_lines, False), daemon=True)
+            t_err = threading.Thread(target=_consume_stream, args=(proc.stderr, stderr_lines, True), daemon=True)
+            t_out.start()
+            t_err.start()
+
+            deadline = time.monotonic() + timeout
+            while proc.poll() is None:
+                if job.cancelled:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    break
+                time.sleep(0.04)
+
+            try:
+                code = proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                code = proc.wait(timeout=1.0)
+
+            t_out.join(timeout=1.0)
+            t_err.join(timeout=1.0)
+        except Exception as exc:
+            stderr_lines.append(str(exc))
+            code = 1
+
+        invalidate_git_cache()
+        fresh: Optional[GitStats] = None
+        if not job.cancelled:
+            with job._lock:
+                job.stage_text = "Updating workspace state…"
+                job.progress = None
+            try:
+                fresh = inspect_repo(repo_path)
+            except Exception:
+                fresh = None
+
+        non_progress_err = [
+            ln for ln in stderr_lines
+            if not ln.startswith(("Enumerating objects:", "Counting objects:", "Compressing objects:", "Writing objects:", "Receiving objects:", "Resolving deltas:"))
+        ]
+        summary_candidates = (stdout_lines + non_progress_err) if code == 0 else (non_progress_err + stdout_lines)
+        final_msg = summary_candidates[-1] if summary_candidates else fallback_msg
+        if job.cancelled:
+            final_msg = f"Cancelled {title.lower()}"
+        elif timed_out:
+            final_msg = f"{title} timed out after {int(timeout)}s"
+            code = 1
+
+        combined_log = "\n".join(stdout_lines + non_progress_err).strip()
+        with job._lock:
+            job.fresh_stats = fresh
+            job.ok = (code == 0) and not job.cancelled and not timed_out
+            job.message = final_msg
+            job.log_output = combined_log
+            job.done = True
+
+    worker = threading.Thread(target=_worker, name=f"hibi-git-{kind}", daemon=True)
+    job._thread = worker
+    worker.start()
+    return job
 
 
 # --- Blame & Terminal ---

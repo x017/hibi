@@ -222,7 +222,11 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
         add("Create New Markdown Note", "Actions", ui.Icon.PLUS, _quick_note)
         add("Save Current Note", "Actions", ui.Icon.CHECK, lambda: setattr(state, "trigger_save_note", True), "Ctrl+S")
         add("Create New Milestone Task", "Actions", ui.Icon.FLAG, _quick_milestone)
-        add("Refresh Git Status & History", "Git", ui.Icon.REFRESH_CW, state.refresh_git)
+        add("Refresh Git Status & History", "Git", ui.Icon.REFRESH_CW, lambda: state.start_git_op("refresh"))
+        if repo_path:
+            add("Git: Pull from Remote", "Git", ui.Icon.ARROW_DOWN, lambda: state.start_git_op("pull"))
+            add("Git: Push to Remote", "Git", ui.Icon.UPLOAD, lambda: state.start_git_op("push"))
+            add("Git: Fetch All Remotes", "Git", ui.Icon.DOWNLOAD, lambda: state.start_git_op("fetch"))
         add(
             "Stage All Git Working Changes",
             "Git",
@@ -384,6 +388,32 @@ def _draw_sidebar(state: HibiState) -> None:
                     state.current_view = key
 
         ui.spacer()
+
+        # Live Background Git Transfer Pill (visible across all tabs while pulling/pushing)
+        if state.git_job is not None:
+            gsnap = state.git_job.snapshot()
+            gkind = gsnap["kind"]
+            s_style = (
+                ui.SpinnerStyle.DOWNLOAD
+                if gkind in ("fetch", "pull")
+                else (ui.SpinnerStyle.UPLOAD if "push" in gkind else ui.SpinnerStyle.ORBIT)
+            )
+            with ui.card(id="sidebar_git_sync_card", width=ui.FILL, pad=10, gap=6):
+                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                    ui.spinner(size=15.0, style=s_style, color=ui.Color.ACCENT)
+                    ui.label(gsnap["title"][:20])
+                    ui.spacer()
+                    if gsnap["progress"] is not None:
+                        ui.muted(f"{int(gsnap['progress'] * 100)}%")
+                    else:
+                        ui.muted(f"{gsnap['elapsed']:.1f}s")
+                ui.progress(
+                    value=gsnap["progress"] or 0.0,
+                    indeterminate=(gsnap["progress"] is None),
+                    tone=ui.Tone.ACCENT,
+                    height=3.5,
+                    width=ui.FILL,
+                )
 
         # Live Pomodoro / Work Time Sidebar Card (accent escalation)
         with ui.card(id="sidebar_work_card", width=ui.FILL, pad=14, gap=8):
@@ -811,8 +841,11 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
             theme[tok] = col
 
     state.pomodoro.tick(play_audio=has_native_app)
+    git_animating = state.poll_git_job()
 
-    if (state.timer.running or state.pomodoro.is_active) and has_native_app:
+    if git_animating and has_native_app:
+        ctx.request_wakeup(0.016)
+    elif (state.timer.running or state.pomodoro.is_active) and has_native_app:
         ctx.request_wakeup(0.25)
 
     if state.pending_toast is not None:
@@ -880,6 +913,7 @@ def main() -> None:
     try:
         app.run(draw)
     finally:
+        state.cancel_git_op()
         state.pomodoro.bell.stop()
         if state.pomodoro.session is not None and state.pomodoro.session.is_blackhole:
             state.pomodoro.stop_blackhole()

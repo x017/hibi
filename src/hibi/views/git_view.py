@@ -310,12 +310,10 @@ def _handle_lazygit_shortcuts(state: HibiState, repo_path: str) -> None:
         return
 
     if ctx.shortcut(ui.Mod.NONE, ui.Key.F):
-        ok, msg = git_fetch(repo_path)
-        _run_and_refresh(state, ok, msg)
+        state.start_git_op("fetch")
         return
     if ctx.shortcut(ui.Mod.SHIFT, ui.Key.P):
-        ok, msg = git_push(repo_path)
-        _run_and_refresh(state, ok, msg)
+        state.start_git_op("push")
         return
 
     gs = state.git_stats
@@ -401,6 +399,72 @@ def _handle_lazygit_shortcuts(state: HibiState, repo_path: str) -> None:
             _reflog_selected_idx = max(0, _reflog_selected_idx - 1)
             _reflog_selected_file = ""
             _request_repaint()
+
+
+def _git_banners_extra_h(state: HibiState) -> float:
+    extra = 76.0 if state.git_stats.sequencer.active else 0.0
+    if state.git_job is not None:
+        extra += 78.0
+    elif state.git_last_sync is not None:
+        extra += 52.0
+    return extra
+
+
+def _draw_git_transfer_banner(state: HibiState) -> None:
+    """Render live non-blocking Pull / Push / Fetch spinner, shimmer stage, and progress bar."""
+    if state.git_job is not None:
+        snap = state.git_job.snapshot()
+        kind = snap["kind"]
+        pct = snap["progress"]
+        if kind in ("pull", "fetch"):
+            sp_style = ui.SpinnerStyle.DOWNLOAD
+            badge_lbl = "⬇ PULL" if kind == "pull" else "⬇ FETCH"
+        elif "push" in kind:
+            sp_style = ui.SpinnerStyle.UPLOAD
+            badge_lbl = "⬆ PUSH"
+        else:
+            sp_style = ui.SpinnerStyle.ORBIT
+            badge_lbl = "⟳ SYNC"
+
+        with ui.card(width=ui.FILL, pad=14, gap=8, border_color=ui.Color.ACCENT):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                ui.spinner(size=20.0, style=sp_style, color=ui.Color.ACCENT)
+                ui.badge(badge_lbl, tone=ui.Tone.ACCENT)
+                ui.shimmer_text(f"{snap['title']}  ·  {snap['stage_text']}")
+                ui.spacer()
+                if pct is not None:
+                    ui.badge(f"{int(pct * 100)}%", tone=ui.Tone.INFO)
+                ui.muted(f"{snap['elapsed']:.1f}s")
+                if ui.button(
+                    "Cancel",
+                    icon=ui.Icon.X,
+                    size=ui.ControlSize.SM,
+                    variant=ui.ButtonVariant.GHOST,
+                    disabled=bool(snap["cancelled"]),
+                ):
+                    state.cancel_git_op()
+
+            ui.progress(
+                value=pct if pct is not None else 0.0,
+                indeterminate=(pct is None),
+                tone=ui.Tone.ACCENT,
+                height=5.0,
+                width=ui.FILL,
+            )
+        return
+
+    if state.git_last_sync is not None:
+        kind, ok, _, msg = state.git_last_sync
+        tone = ui.Tone.SUCCESS if ok else ui.Tone.DANGER
+        col = ui.Color.SUCCESS if ok else ui.Color.DANGER
+        with ui.card(width=ui.FILL, pad=12, gap=6, border_color=col):
+            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                ui.icon(ui.Icon.CIRCLE_CHECK if ok else ui.Icon.CIRCLE_ALERT, size=17, color=col)
+                ui.badge(f"{kind.upper()} {'DONE' if ok else 'FAILED'}", tone=tone)
+                ui.label(msg[:96])
+                ui.spacer()
+                if ui.icon_button(ui.Icon.X, tooltip="Dismiss"):
+                    state.git_last_sync = None
 
 
 def _draw_sequencer_banner(state: HibiState, repo_path: str, conflict_count: int) -> None:
@@ -513,37 +577,64 @@ def draw_git_view(state: HibiState) -> None:
                             ui.badge("Clean", tone=ui.Tone.SUCCESS)
                     ui.muted(repo_path)
 
+            active_job = state.git_job.snapshot() if state.git_job is not None else None
+            busy_kind = active_job["kind"] if active_job is not None else ""
+            job_running = active_job is not None
+
             if gs.valid:
-                if ui.button("Fetch", icon=ui.Icon.DOWNLOAD, variant=ui.ButtonVariant.OUTLINE):
-                    ok, msg = git_fetch(repo_path)
-                    _run_and_refresh(state, ok, msg)
                 if ui.button(
-                    "Pull (Rebase)" if _pull_rebase else "Pull",
+                    "Fetching…" if busy_kind == "fetch" else "Fetch",
+                    icon=ui.Icon.DOWNLOAD,
+                    variant=ui.ButtonVariant.OUTLINE,
+                    loading=(busy_kind == "fetch"),
+                    disabled=(job_running and busy_kind != "fetch"),
+                ):
+                    state.start_git_op("fetch")
+                pull_lbl = "Pulling…" if busy_kind == "pull" else ("Pull (Rebase)" if _pull_rebase else "Pull")
+                if ui.button(
+                    pull_lbl,
                     icon=ui.Icon.ARROW_DOWN,
                     variant=ui.ButtonVariant.OUTLINE,
+                    loading=(busy_kind == "pull"),
+                    disabled=(job_running and busy_kind != "pull"),
                 ):
-                    ok, msg = git_pull(repo_path, rebase=_pull_rebase)
-                    _run_and_refresh(state, ok, msg)
-                if ui.button("Push", icon=ui.Icon.UPLOAD, variant=ui.ButtonVariant.SECONDARY):
-                    ok, msg = git_push(repo_path)
-                    _run_and_refresh(state, ok, msg)
+                    state.start_git_op("pull", rebase=_pull_rebase)
+                is_pushing = busy_kind in ("push", "push_upstream")
+                if ui.button(
+                    "Pushing…" if is_pushing else "Push",
+                    icon=ui.Icon.UPLOAD,
+                    variant=ui.ButtonVariant.SECONDARY,
+                    loading=is_pushing,
+                    disabled=(job_running and not is_pushing),
+                ):
+                    state.start_git_op("push")
                 if gs.ahead > 0 and gs.behind > 0:
                     if ui.button(
-                        "Force-Lease",
+                        "Pushing…" if busy_kind == "force_push" else "Force-Lease",
                         icon=ui.Icon.SHIELD,
                         variant=ui.ButtonVariant.GHOST,
+                        loading=(busy_kind == "force_push"),
+                        disabled=(job_running and busy_kind != "force_push"),
                         tooltip="git push --force-with-lease",
                     ):
-                        ok, msg = git_push(repo_path, force_with_lease=True)
-                        _run_and_refresh(state, ok, msg)
+                        state.start_git_op("force_push")
             if gh_url:
                 if ui.button("Remote", icon=ui.Icon.EXTERNAL_LINK, variant=ui.ButtonVariant.GHOST):
                     ui.open_url(gh_url)
             if gs.valid:
                 if ui.icon_button(ui.Icon.KEYBOARD, tooltip="LazyGit Shortcuts (?)"):
                     _keymap_dialog_open = True
-            if ui.button("Refresh", icon=ui.Icon.REFRESH_CW, variant=ui.ButtonVariant.GHOST):
-                state.refresh_git()
+            if ui.button(
+                "Refreshing…" if busy_kind == "refresh" else "Refresh",
+                icon=ui.Icon.REFRESH_CW,
+                variant=ui.ButtonVariant.GHOST,
+                loading=(busy_kind == "refresh"),
+                disabled=(job_running and busy_kind != "refresh"),
+            ):
+                if gs.valid:
+                    state.start_git_op("refresh")
+                else:
+                    state.refresh_git()
 
         if not gs.valid:
             with ui.card(width=ui.FILL, pad=28, gap=12):
@@ -561,6 +652,16 @@ def draw_git_view(state: HibiState) -> None:
                     )
             return
 
+        if state.git_console_events:
+            term_buf = _ensure_terminal(repo_path, proj["id"])
+            for cmd_disp, ev_ok, ev_body in state.git_console_events:
+                term_buf.write(f"\x1b[1;32m$ {cmd_disp}\x1b[0m\n")
+                col_pre = "" if ev_ok else "\x1b[31m"
+                col_rst = "" if ev_ok else "\x1b[0m"
+                term_buf.write(f"{col_pre}{ev_body}{col_rst}\n")
+            state.git_console_events.clear()
+
+        _draw_git_transfer_banner(state)
         _draw_sequencer_banner(state, repo_path, conflicted_cnt)
         _draw_keymap_dialog()
 
@@ -599,7 +700,7 @@ def _draw_changes_and_branches_tab(state: HibiState, repo_path: str) -> None:
     staged_files = [f for f in gs.status_files if f.staged]
     unstaged_files = [f for f in gs.status_files if f.has_unstaged]
     vh = _viewport_h()
-    seq_extra = 76.0 if gs.sequencer.active else 0.0
+    seq_extra = _git_banners_extra_h(state)
     if _lazy_subpane > 2 or _lazy_subpane < 0:
         _lazy_subpane = 0
 
@@ -916,9 +1017,15 @@ def _draw_changes_and_branches_tab(state: HibiState, repo_path: str) -> None:
                                                 _run_and_refresh(state, ok, msg)
                                         else:
                                             if not br.upstream and gs.remotes:
-                                                if ui.button("Push -u origin", size=ui.ControlSize.SM, variant=ui.ButtonVariant.OUTLINE):
-                                                    ok, msg = git_push(repo_path, set_upstream_branch=br.name)
-                                                    _run_and_refresh(state, ok, msg)
+                                                is_up_busy = state.git_job is not None and state.git_job.kind == "push_upstream"
+                                                if ui.button(
+                                                    "Pushing…" if is_up_busy else "Push -u origin",
+                                                    size=ui.ControlSize.SM,
+                                                    variant=ui.ButtonVariant.OUTLINE,
+                                                    loading=is_up_busy,
+                                                    disabled=(state.git_job is not None and not is_up_busy),
+                                                ):
+                                                    state.start_git_op("push_upstream", upstream_branch=br.name)
                                         if not br.is_remote:
                                             if ui.button("Rename", size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
                                                 _branch_rename_target = br.name
@@ -1322,7 +1429,7 @@ def _draw_right_inspector_pane(
                                         _selected_hunk_lines.discard(g_idx)
 
         # --- Body: Diff Only (0) | Split Diff + Inline Editor (1) | Full Inline Editor (2) ---
-        seq_extra = 76.0 if state.git_stats.sequencer.active else 0.0
+        seq_extra = _git_banners_extra_h(state)
         extra_bars_h = (52.0 if switcher_entries else 0.0) + (46.0 if hunks else 0.0) + (165.0 if _line_stage_open else 0.0) + seq_extra
 
         if _editor_mode == 0:
@@ -1560,7 +1667,7 @@ def _draw_conflict_resolver_card(
                 ok, msg = git_write_worktree_file(repo_path, _diff_path, _conflict_buf, stage=(len(blocks) == 0))
                 _run_and_refresh(state, ok, msg)
 
-        seq_extra = 76.0 if state.git_stats.sequencer.active else 0.0
+        seq_extra = _git_banners_extra_h(state)
         avail_h = max(310.0, vh - 355.0 - seq_extra)
         ce_id = f"cf_ce_{_diff_path}"
 
