@@ -129,6 +129,12 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
             lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 2)),
         )
         add(
+            "Go to Git: Reflog & Worktrees",
+            "Navigation",
+            ui.Icon.GIT_BRANCH,
+            lambda: (setattr(state, "current_view", "git"), setattr(state, "git_tab", 3)),
+        )
+        add(
             "Go to Notes Studio (Split View)",
             "Navigation",
             ui.Icon.FILE_TEXT,
@@ -318,7 +324,10 @@ def _handle_global_shortcuts(ctx: ui.UI, state: HibiState, app: Optional[ui.App]
 
     if state.active_project:
         if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.S) or ctx.shortcut(ui.Mod.CTRL, ui.Key.S):
-            state.trigger_save_note = True
+            if state.current_view == "git":
+                state.trigger_save_git_editor = True
+            else:
+                state.trigger_save_note = True
         if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.P) or ctx.shortcut(ui.Mod.CTRL, ui.Key.P):
             state.current_view = "pomodoro"
         tab_keys = [

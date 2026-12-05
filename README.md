@@ -74,11 +74,13 @@ Inspired by [Pomodorus](https://github.com/yazdanctx/pomodorus): while a focus s
 
 ### Git Workbench
 
-Direct working-tree operations for attached repositories without leaving the project workspace:
+LazyGit-style working-tree, history, and conflict management for attached repositories:
 
-- Stage, unstage, or discard individual files, inspect side-by-side or inline diffs, manage branches and stashes, and view file blame.
-- Link commits to tasks from the Commit Composer (appends `[task:<id>]` to the commit subject so commits appear on the linked task).
-- Fetch, pull, and push using your system `git` configuration (`GIT_TERMINAL_PROMPT=0` so background calls never hang on credential prompts).
+- **Hunk & line-level staging**: step through diff hunks (`n` / `b`), stage or unstage individual hunks (`s` / `u`), or select specific `-` / `+` lines inside a hunk to stage, unstage, or discard.
+- **Inline Diff Code Editor**: switch between `Diff`, `Diff + Edit` (live diff above a syntax-highlighted editor), and `Editor` (`e` jumps directly to the active hunk line; `Ctrl+S` saves; **Save & Stage** writes and stages in one step).
+- **Merge Conflict Resolver**: detects active `merge`, `rebase`, `cherry-pick`, `revert`, and `bisect` sequencer states with top **Continue / Skip / Abort** controls. Conflicted files open side-by-side `Ours vs Theirs` conflict region diffs above a live merged code buffer with per-region **Accept Ours**, **Accept Theirs**, and **Accept Both** actions.
+- **Interactive commit & branch tools**: non-interactive commit **Reword**, **Squash**, **Fixup**, **Drop**, **Cherry-pick**, **Revert**, and **Soft / Mixed / Hard Reset**; branch checkout, merge, rebase-onto, fast-forward, rename, and `--force-with-lease` push; **Reflog** recovery timeline, linked **Worktrees**, and **Remotes** management.
+- **Task linking**: link commits to tasks from the Commit Composer (`[task:<id>]`).
 
 ![Git Workbench](docs/screenshots/git-workbench.png)
 
@@ -157,7 +159,8 @@ hibi tray                               # Run system tray icon (Ctrl+Alt+H hotke
 | `Ctrl+5` | Settings |
 | `Ctrl+6` or `Ctrl+P` | Pomodoro & Blackhole Timer |
 | `Ctrl+7` | Daily Workspace & Knowledge Graph |
-| `Ctrl+S` / `Cmd+S` | Save current Markdown note |
+| `Ctrl+S` / `Cmd+S` | Save current Markdown note or active Git editor buffer |
+| `j` / `k`, `Space`, `n` / `b`, `s` / `u`, `e`, `?` | LazyGit navigation, stage/unstage, hunk step, hunk stage/unstage, inline edit, and keymap inside Git Workbench |
 | `F11` | Toggle fullscreen |
 
 ## Data Storage & Backups

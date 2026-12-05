@@ -109,6 +109,7 @@ class HibiState:
     # Command palette & cross-view triggers
     cmd_palette_open: bool = False
     trigger_save_note: bool = False
+    trigger_save_git_editor: bool = False
 
     pending_toast: Optional[tuple[str, ui.Tone]] = None
 
