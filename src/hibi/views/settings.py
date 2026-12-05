@@ -19,7 +19,6 @@ from ..customization import (
 )
 from ..db import DEFAULT_TAGS, parse_tags
 from ..i18n import GIT_LINK_PREFIXES, join_git_url, locale_manager, rtl_input, split_git_url, tr
-from ..markdown_lsp import get_external_markdown_lsp
 from ..state import (
     ACCENT_MAP,
     WORK_HEATMAP_PRESETS,
@@ -709,33 +708,6 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
             )
             if abs(scale - state.font_scale) > 0.001:
                 state.set_ui_scale(scale, toast=False)
-
-        ui.separator()
-
-        # Markdown Language Server (LSP)
-        ext_lsp = get_external_markdown_lsp()
-        detected_ext = ext_lsp.detect_server(state.markdown_lsp_cmd)
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=14, wrap=True):
-            with ui.column(gap=4, width=ui.GROW()):
-                ui.label("Markdown Language Server (LSP)")
-                ui.muted(
-                    "Live diagnostics, [[wiki-link]] & #heading completions, hover previews, formatting, and optional stdio server bridge."
-                )
-            ui.badge(
-                f"Built-in + {detected_ext[0]}" if detected_ext else "Built-in MD-LSP Active",
-                tone=ui.Tone.SUCCESS if state.markdown_lsp_enabled else ui.Tone.NEUTRAL,
-            )
-            lsp_on = ui.switch("Enable LSP", state.markdown_lsp_enabled)
-            if lsp_on != state.markdown_lsp_enabled:
-                state.set_markdown_lsp_enabled(lsp_on)
-            new_lsp_cmd = rtl_input(
-                "st_md_lsp_cmd",
-                state.markdown_lsp_cmd,
-                placeholder="External stdio cmd (e.g. marksman server)",
-                width=245,
-            )
-            if new_lsp_cmd != state.markdown_lsp_cmd:
-                state.set_markdown_lsp_cmd(new_lsp_cmd)
 
         ui.separator()
 

@@ -109,12 +109,7 @@ class HibiState:
     # Command palette & cross-view triggers
     cmd_palette_open: bool = False
     trigger_save_note: bool = False
-    trigger_format_note: bool = False
     trigger_save_git_editor: bool = False
-
-    # Markdown LSP preferences
-    markdown_lsp_enabled: bool = True
-    markdown_lsp_cmd: str = ""
 
     # Non-blocking Git network/refresh state (Fetch / Pull / Push)
     git_job: Optional[GitAsyncJob] = None
@@ -145,8 +140,6 @@ class HibiState:
             self.sidebar_width = max(200, min(310, int(float(self.db.get_setting("sidebar_width", "242")))))
         except ValueError:
             self.sidebar_width = 242
-        self.markdown_lsp_enabled = self.db.get_setting("markdown_lsp_enabled", "1") != "0"
-        self.markdown_lsp_cmd = self.db.get_setting("markdown_lsp_cmd", "")
         self.custom_themes = parse_custom_themes_json(self.db.get_setting("custom_themes", "[]"))
 
         self.pomodoro = PomodoroEngine(self.db)
@@ -323,18 +316,6 @@ class HibiState:
     def step_ui_scale(self, delta: Optional[float], *, toast: bool = True) -> float:
         target = 1.0 if delta is None else (self.font_scale + float(delta))
         return self.set_ui_scale(target, toast=toast)
-
-    def set_markdown_lsp_enabled(self, enabled: bool) -> None:
-        val = bool(enabled)
-        if val != self.markdown_lsp_enabled:
-            self.markdown_lsp_enabled = val
-            self.db.set_setting("markdown_lsp_enabled", "1" if val else "0")
-
-    def set_markdown_lsp_cmd(self, cmd: str) -> None:
-        clean = (cmd or "").strip()
-        if clean != self.markdown_lsp_cmd:
-            self.markdown_lsp_cmd = clean
-            self.db.set_setting("markdown_lsp_cmd", clean)
 
     def set_sidebar_width(self, px: int) -> None:
         clamped = max(200, min(310, int(px)))

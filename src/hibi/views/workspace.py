@@ -12,6 +12,7 @@ from nexa._context_var import get_current_ui
 from ..db import compute_markdown_checklist, parse_iso_date
 from ..integrations import fetch_pull_requests, snapshot
 from ..i18n import rtl_input
+from ..markdown_view import render_markdown, resolve_wikilink_note
 from ..state import HibiState
 
 _quick = ''
@@ -113,7 +114,21 @@ def _daily(state: HibiState, pid: str) -> None:
         )
 
     with ui.card(width=ui.FILL, pad=20, gap=12):
-        ui.markdown('daily_review', state.workspace.review(pid, day, day, state.git_stats.recent_commits), width=ui.FILL)
+        rev_res = render_markdown(
+            'daily_review',
+            state.workspace.review(pid, day, day, state.git_stats.recent_commits),
+            width=ui.FILL,
+            direction=state.direction,
+        )
+        if rev_res.link:
+            if rev_res.link.startswith('task:'):
+                _open_task(state, rev_res.link[5:].strip())
+            elif rev_res.is_wikilink or rev_res.link.startswith('wikilink:'):
+                matched, _ = resolve_wikilink_note(rev_res.link, state.db.list_notes(pid))
+                if matched is not None:
+                    _open_note(state, matched['id'])
+            else:
+                ui.open_url(rev_res.link)
 
 
 def _habits(state: HibiState, pid: str) -> None:
@@ -627,7 +642,7 @@ def _connections(state: HibiState, pid: str) -> None:
                     state.db.path.parent / 'backups' / f'manual-{date.today().isoformat()}.sqlite3',
                 )
                 state.notify(f'Backup saved: {target}', ui.Tone.SUCCESS)
-        ui.markdown(
+        render_markdown(
             'sync_instructions',
             '''**Private Git snapshot exchange** (explicit single-writer; no live SQLite merging):
 
@@ -638,6 +653,7 @@ def _connections(state: HibiState, pid: str) -> None:
 
 Snapshots include notes and local project paths — only push to a private repository you control. Restore always saves a `.before-restore` safety copy first.''',
             width=ui.FILL,
+            direction=state.direction,
         )
         ui.separator()
         ui.heading('Global quick capture & CLI', level=4)

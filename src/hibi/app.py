@@ -13,7 +13,6 @@ from .customization import (
 )
 from .git_info import git_stage_all
 from .i18n import locale_manager, tr
-from .markdown_lsp import shutdown_markdown_lsp
 from .pomodoro import format_pomo_clock, format_pomo_elapsed_clock, format_pomo_ring
 from .state import ACCENT_MAP, HibiState, format_duration
 from .views.dashboard import draw_dashboard
@@ -298,14 +297,6 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
         lambda: state.step_ui_scale(None),
         "Ctrl+0",
     )
-    if state.active_project:
-        add(
-            "Notes: Format Markdown Document (LSP)",
-            "Notes",
-            ui.Icon.CODE,
-            lambda: (setattr(state, "current_view", "notes"), setattr(state, "trigger_format_note", True)),
-            "Ctrl+Shift+F",
-        )
     add(
         "Toggle Fullscreen (F11)",
         "Preferences",
@@ -352,11 +343,6 @@ def _handle_global_shortcuts(ctx: ui.UI, state: HibiState, app: Optional[ui.App]
         state.cmd_palette_open = not state.cmd_palette_open
 
     if state.active_project:
-        if (
-            ctx.shortcut(ui.Mod.PRIMARY | ui.Mod.SHIFT, ui.Key.F)
-            or ctx.shortcut(ui.Mod.CTRL | ui.Mod.SHIFT, ui.Key.F)
-        ) and state.current_view == "notes":
-            state.trigger_format_note = True
         if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.S) or ctx.shortcut(ui.Mod.CTRL, ui.Key.S):
             if state.current_view == "git":
                 state.trigger_save_git_editor = True
@@ -944,7 +930,6 @@ def main() -> None:
     try:
         app.run(draw)
     finally:
-        shutdown_markdown_lsp()
         state.cancel_git_op()
         state.pomodoro.bell.stop()
         if state.pomodoro.session is not None and state.pomodoro.session.is_blackhole:

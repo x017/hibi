@@ -86,9 +86,8 @@ LazyGit-style working-tree, history, and conflict management for attached reposi
 
 ### Notes Studio & Knowledge Graph
 
-- Folder-organized Markdown notes with Editor, Split, and Reader modes, syntax-highlighted code editing, and `.md` import/export.
-- **Markdown LSP**: built-in workspace analyzer plus optional non-blocking JSON-RPC stdio client for external servers (`marksman`, `markdown-oxide`, `remark-language-server`, `zk`, or a custom command in Settings). Provides live diagnostics (broken `[[wiki-links]]`, missing `#heading` anchors, missing relative file links, unclosed code fences, mismatched table columns) with 1-click quick fixes, cursor completions (`[[`, `[[Note#`, `](#`, `#tag`, `@task`, ```` ```lang ````, `/slash` snippets), hover previews, `F12` go-to-definition, document symbol outline, GFM table/checklist formatting (`Ctrl+Shift+F`), and project-wide wiki-link rename.
-- `[[Wiki Links]]` (`[[Note Title]]`, `[[Note Title#Heading]]`, `[[Note Title|Alias]]`) outside code blocks automatically build forward links, backlinks, and an interactive **Knowledge Graph** (`Node Canvas`, `Flow Graph`, and `Link Flow & Map`).
+- Folder-organized Markdown notes with Editor, Split, and Reader modes, syntax-highlighted code editing, GFM tables, callout blocks (`> [!NOTE]`, `> [!WARNING]`), YAML frontmatter badges, and `.md` import/export.
+- `[[Wiki Links]]` (`[[Note Title]]`, `[[Note Title#Heading]]`, `[[Note Title|Alias]]`) render as interactive links in preview and automatically build forward links, backlinks, and an interactive **Knowledge Graph** (`Node Canvas`, `Flow Graph`, and `Link Flow & Map`).
 - Recursive Obsidian / Markdown folder import copies `.md` files into SQLite once while preserving folder paths; external vault files are never modified.
 - Note checklists (`- [ ]`) can be promoted into tracked project tasks idempotently, and completing the task checks off the corresponding line in the note.
 
@@ -162,7 +161,6 @@ hibi tray                               # Run system tray icon (Ctrl+Alt+H hotke
 | `Ctrl+7` | Daily Workspace & Knowledge Graph |
 | `Ctrl+S` / `Cmd+S` | Save current Markdown note or active Git editor buffer |
 | `Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0` | Zoom UI scale in (`+5%`), out (`-5%`), or reset (`1.00x`) |
-| `Ctrl+Space`, `F12`, `Ctrl+Shift+F` | Accept top Markdown LSP completion, go to definition, or format Markdown note |
 | `j` / `k`, `Space`, `n` / `b`, `s` / `u`, `e`, `?` | LazyGit navigation, stage/unstage, hunk step, hunk stage/unstage, inline edit, and keymap inside Git Workbench |
 | `F11` | Toggle fullscreen |
 

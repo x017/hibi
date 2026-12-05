@@ -9,21 +9,11 @@ from nexa._context_var import get_current_ui
 
 from ..db import compute_markdown_checklist
 from ..i18n import has_rtl_chars, rtl_input, rtl_search, rtl_textarea, tr
-from ..markdown_lsp import (
-    DiagnosticSeverity,
-    MarkdownCompletionItem,
-    MarkdownDiagnostic,
-    MarkdownDocumentAnalysis,
-    MarkdownHoverInfo,
-    analyze_markdown,
-    apply_completion,
-    apply_quick_fix,
-    complete_at_cursor,
-    extract_heading_map,
-    format_markdown,
-    get_external_markdown_lsp,
-    hover_at_cursor,
-    rename_wikilinks_across_project,
+from ..markdown_view import (
+    extract_heading_lines,
+    markdown_apply_task,
+    render_markdown,
+    resolve_wikilink_note,
     slugify_heading,
 )
 from ..state import HibiState
@@ -81,15 +71,12 @@ _show_note_props: bool = False
 _import_picker_open: bool = False
 _export_picker_open: bool = False
 
-# Markdown LSP interactive editor state
+# Editor cursor & navigation state
 _ed_cursor_byte: int = 0
 _ed_line: int = 1
 _ed_col: int = 1
-_ed_focused: bool = False
 _pending_goto: Optional[tuple[int, int]] = None
 _pending_select_byte: Optional[int] = None
-_show_lsp_panel: bool = False
-_lsp_panel_tab: int = 0  # 0=Diagnostics, 1=Symbols & Outline
 
 
 def _sync_flags(flags: list[bool], n: int) -> list[bool]:
@@ -153,19 +140,42 @@ def _flush_save(state: HibiState, sync_disk: bool = False) -> None:
         _last_saved_label = f"Saved · {ts}"
 
 
-def _append_snippet(snippet: str) -> None:
+def _append_snippet(snippet: str, *, block: bool = False, blank_line_before: bool = False) -> None:
     global _buf_content, _dirty, _pending_select_byte
     raw = _buf_content.encode("utf-8")
     if _use_code_editor and not has_rtl_chars(_buf_content) and 0 <= _ed_cursor_byte <= len(raw):
-        ins = snippet.encode("utf-8")
-        merged = raw[:_ed_cursor_byte] + ins + raw[_ed_cursor_byte:]
-        _buf_content = merged.decode("utf-8", errors="replace")
+        before = raw[:_ed_cursor_byte].decode("utf-8", errors="replace")
+        after = raw[_ed_cursor_byte:].decode("utf-8", errors="replace")
+        prefix = ""
+        if block and before:
+            if blank_line_before:
+                if before.endswith("\n\n"):
+                    prefix = ""
+                elif before.endswith("\n"):
+                    prefix = "\n"
+                else:
+                    prefix = "\n\n"
+            elif not before.endswith("\n"):
+                prefix = "\n"
+        suffix = ""
+        if block and after and not after.startswith("\n") and not snippet.endswith("\n"):
+            suffix = "\n"
+
+        inserted = f"{prefix}{snippet}{suffix}"
+        _buf_content = f"{before}{inserted}{after}"
+        before_b = len(before.encode("utf-8"))
+        prefix_b = len(prefix.encode("utf-8"))
         if snippet == "[[]]":
-            _pending_select_byte = _ed_cursor_byte + 2
+            _pending_select_byte = before_b + prefix_b + 2
         else:
-            _pending_select_byte = _ed_cursor_byte + len(ins)
+            _pending_select_byte = before_b + len(inserted.encode("utf-8"))
     else:
-        sep = "" if (not _buf_content or _buf_content.endswith("\n")) else "\n"
+        if not _buf_content:
+            sep = ""
+        elif block and blank_line_before:
+            sep = "" if _buf_content.endswith("\n\n") else ("\n" if _buf_content.endswith("\n") else "\n\n")
+        else:
+            sep = "" if _buf_content.endswith("\n") else "\n"
         _buf_content = f"{_buf_content}{sep}{snippet}"
     _dirty = True
 
@@ -186,96 +196,12 @@ def _extract_headings(md: str) -> list[tuple[int, str, int]]:
     return headings
 
 
-def _compute_note_lsp_analysis(
-    state: HibiState,
-    active_note: dict,
-    notes: list[dict],
-    tasks: list[dict],
-    repo_path: str,
-) -> MarkdownDocumentAnalysis:
-    if not state.markdown_lsp_enabled:
-        return MarkdownDocumentAnalysis()
-
-    linked_path = str(active_note.get("file_path") or "")
-    analysis = analyze_markdown(
-        _buf_content,
-        current_note_id=active_note["id"],
-        note_file_path=linked_path,
-        repo_path=repo_path,
-        project_notes=notes,
-        project_tasks=tasks,
-    )
-
-    ext_client = get_external_markdown_lsp()
-    if ext_client.ensure_started(repo_path or str(Path.cwd()), state.markdown_lsp_cmd):
-        analysis.external_server = ext_client.server_name
-        analysis.external_active = ext_client.is_running
-        doc_uri = (
-            Path(linked_path).expanduser().resolve().as_uri()
-            if linked_path
-            else (Path(repo_path or ".") / f".hibi-note-{active_note['id']}.md").resolve().as_uri()
-        )
-        ext_diags = ext_client.sync_document(doc_uri, _buf_content)
-        seen_keys = {(d.line, d.message) for d in analysis.diagnostics}
-        for ed in ext_diags:
-            if (ed.line, ed.message) not in seen_keys:
-                analysis.diagnostics.append(ed)
-                seen_keys.add((ed.line, ed.message))
-        analysis.diagnostics.sort(key=lambda d: (d.line, d.column, d.severity))
-
-    return analysis
-
-
-def _navigate_hover_target(
-    state: HibiState,
-    hover: MarkdownHoverInfo,
-    notes_by_id: dict[str, dict],
-    pid: str,
-) -> bool:
-    global _pending_goto
-    if hover.missing_note_title:
-        if _dirty and _loaded_note_id:
-            _flush_save(state)
-        nid = state.db.add_note(
-            pid,
-            title=hover.missing_note_title,
-            folder=_buf_folder or "General",
-            content=f"# {hover.missing_note_title}\n\n",
-            tags=[],
-        )
-        created = state.db.get_note(nid)
-        if created:
-            _load_note_into_buffer(created)
-            state.notify(f"Created & opened '{hover.missing_note_title}'", ui.Tone.SUCCESS)
-        return True
-
-    if hover.target_note_id and hover.target_note_id in notes_by_id:
-        target_ln = max(1, hover.target_line or 1)
-        if hover.target_note_id == _loaded_note_id:
-            if state.notes_mode == 2:
-                state.notes_mode = 1
-            _pending_goto = (target_ln, 1)
-        else:
-            if _dirty and _loaded_note_id:
-                _flush_save(state)
-            if state.notes_mode == 2:
-                state.notes_mode = 1
-            _load_note_into_buffer(notes_by_id[hover.target_note_id], goto_line=target_ln)
-        return True
-
-    if hover.kind == "url" and hover.target_file:
-        ui.open_url(hover.target_file)
-        return True
-
-    return False
-
-
 def draw_notes(state: HibiState) -> None:
     global _open_tab_ids, _loaded_note_id, _loaded_proj_id
     global _buf_title, _buf_folder, _buf_content, _dirty, _auto_save
     global _note_search, _filter_tag_flags, _template_idx, _use_code_editor, _new_custom_tag, _show_outline, _show_note_props
     global _import_picker_open, _export_picker_open
-    global _pending_goto, _pending_select_byte, _show_lsp_panel, _lsp_panel_tab
+    global _pending_goto
 
     proj = state.active_project
     if not proj:
@@ -294,7 +220,6 @@ def draw_notes(state: HibiState) -> None:
 
     notes = state.db.list_notes(pid)
     notes_by_id = {n["id"]: n for n in notes}
-    tasks = state.db.list_tasks(pid)
     _open_tab_ids = [nid for nid in _open_tab_ids if nid in notes_by_id]
 
     if state.selected_note_id and state.selected_note_id in notes_by_id:
@@ -313,19 +238,13 @@ def draw_notes(state: HibiState) -> None:
             _flush_save(state)
             state.notify("Note saved", ui.Tone.SUCCESS)
 
-    if state.trigger_format_note:
-        state.trigger_format_note = False
-        if _loaded_note_id and _buf_content.strip():
-            formatted = format_markdown(_buf_content)
-            if formatted != _buf_content:
-                _buf_content = formatted
-                _dirty = True
-                state.notify("Formatted Markdown document (LSP)", ui.Tone.SUCCESS)
-            else:
-                state.notify("Markdown is already formatted", ui.Tone.INFO)
-
     ctx = get_current_ui()
+    vw = float(ctx.viewport_size.x)
     vh = float(ctx.viewport_size.y)
+    eff_sb = round(state.sidebar_width * max(0.9, min(1.30, state.ui_scale)))
+    content_w = max(560.0, vw - eff_sb - 56.0)
+    explorer_w = round(min(290.0, max(210.0, content_w * 0.24)))
+    outline_w = round(min(245.0, max(180.0, content_w * 0.20)))
     explorer_h = max(540.0, vh - 170.0)
 
     with (
@@ -404,10 +323,10 @@ def draw_notes(state: HibiState) -> None:
             elif not exp_res.open:
                 _export_picker_open = False
 
-        # --- Spacious Studio Row (No ui.split Divider Line!) ---
-        with ui.row(width=ui.FILL, gap=24, align=ui.Align.START):
+        # --- Spacious Studio Row ---
+        with ui.row(width=ui.FILL, gap=20, align=ui.Align.START):
             # ================= LEFT: Organized Folder & Tag Explorer =================
-            with ui.card(id="notes_explorer_card", width=300, height=explorer_h, pad=20, gap=14):
+            with ui.card(id="notes_explorer_card", width=explorer_w, height=explorer_h, pad=18, gap=14):
                 _note_search = rtl_search(
                     "notes_search_in",
                     _note_search,
@@ -488,7 +407,7 @@ def draw_notes(state: HibiState) -> None:
                                                         _load_note_into_buffer(n)
                                     _folder_open_state[fname] = tr_s.open
 
-            # ================= RIGHT: Document Tabs, Toolbar, LSP, Editor & Live Preview =================
+            # ================= RIGHT: Document Tabs, Toolbar, Editor & Live Preview =================
             active_note = notes_by_id.get(_loaded_note_id) if _loaded_note_id else None
             if active_note is None:
                 with ui.card(width=ui.GROW(), height=explorer_h, pad=28, align=ui.Align.CENTER):
@@ -531,50 +450,7 @@ def draw_notes(state: HibiState) -> None:
                         active_note = notes_by_id[_loaded_note_id]
 
                     if not note_closed_all and active_note is not None:
-                        lsp_analysis = _compute_note_lsp_analysis(state, active_note, notes, tasks, repo_path)
-                        diag_cnt = len(lsp_analysis.diagnostics)
-                        hover_info = (
-                            hover_at_cursor(
-                                _buf_content,
-                                _ed_cursor_byte,
-                                current_note_id=_loaded_note_id,
-                                note_file_path=str(active_note.get("file_path") or ""),
-                                repo_path=repo_path,
-                                project_notes=notes,
-                                project_tasks=tasks,
-                            )
-                            if state.markdown_lsp_enabled and state.notes_mode != 2
-                            else None
-                        )
-                        completions = (
-                            complete_at_cursor(
-                                _buf_content,
-                                _ed_cursor_byte,
-                                current_note_id=_loaded_note_id,
-                                project_notes=notes,
-                                project_tags=all_tags,
-                                project_tasks=tasks,
-                            )
-                            if state.markdown_lsp_enabled and state.notes_mode != 2 and _use_code_editor and not has_rtl_chars(_buf_content)
-                            else []
-                        )
-
-                        # F12 Go-to-Definition & Ctrl+Space Accept Top Completion
-                        if state.markdown_lsp_enabled and state.notes_mode != 2:
-                            if ctx.shortcut(ui.Mod.NONE, ui.Key.F12) and hover_info is not None:
-                                if _navigate_hover_target(state, hover_info, notes_by_id, pid):
-                                    notes = state.db.list_notes(pid)
-                                    notes_by_id = {n["id"]: n for n in notes}
-                                    active_note = notes_by_id.get(_loaded_note_id, active_note)
-                            elif (
-                                (ctx.shortcut(ui.Mod.CTRL, ui.Key.SPACE) or ctx.shortcut(ui.Mod.PRIMARY, ui.Key.SPACE))
-                                and completions
-                            ):
-                                _accept_completion_item(state, pid, completions[0])
-                                notes = state.db.list_notes(pid)
-                                notes_by_id = {n["id"]: n for n in notes}
-
-                        # 2) Formatting, File Action & Markdown LSP Toolbar
+                        # 2) Formatting & File Action Toolbar
                         with ui.toolbar("notes_fmt_toolbar", style=ui.ToolbarStyle.GROUPED):
                             with ui.toolbar_group():
                                 if ui.toolbar_primary(
@@ -594,75 +470,34 @@ def draw_notes(state: HibiState) -> None:
                             ui.toolbar_separator()
                             with ui.toolbar_group():
                                 if ui.toolbar_button(label="H1", tooltip="Heading 1"):
-                                    _append_snippet("# Heading 1\n")
+                                    _append_snippet("# Heading 1\n", block=True, blank_line_before=True)
                                 if ui.toolbar_button(label="H2", tooltip="Heading 2"):
-                                    _append_snippet("## Heading 2\n")
+                                    _append_snippet("## Heading 2\n", block=True, blank_line_before=True)
                                 if ui.toolbar_button(label="B", tooltip="Bold"):
                                     _append_snippet("**bold text**")
                                 if ui.toolbar_button(label="I", tooltip="Italic"):
                                     _append_snippet("*italic text*")
-                                if ui.toolbar_button(label="[[]]", tooltip="Insert Wiki-Link (triggers LSP completion)"):
+                                if ui.toolbar_button(label="[[]]", tooltip="Insert Wiki-Link"):
                                     _append_snippet("[[]]")
 
                             ui.toolbar_separator()
                             with ui.toolbar_group():
                                 if ui.toolbar_button(ui.Icon.CHECK, label="Task", tooltip="Insert Checklist Item"):
-                                    _append_snippet("- [ ] Action item\n")
+                                    _append_snippet("- [ ] Action item\n", block=True)
                                 if ui.toolbar_button(label="Table", tooltip="Markdown Table"):
-                                    _append_snippet("| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n")
-                                if ui.toolbar_button(ui.Icon.CODE, label="Format", tooltip="Format Markdown Document (Ctrl+Shift+F)"):
-                                    formatted = format_markdown(_buf_content)
-                                    if formatted != _buf_content:
-                                        _buf_content = formatted
-                                        _dirty = True
-                                        state.notify("Formatted Markdown document", ui.Tone.SUCCESS)
-                                    else:
-                                        state.notify("Document is already cleanly formatted", ui.Tone.INFO)
-                                lsp_lbl = f"LSP ({diag_cnt})" if diag_cnt > 0 else "LSP ✓"
-                                lsp_tone = (
-                                    ui.Tone.ACCENT
-                                    if _show_lsp_panel
-                                    else (ui.Tone.WARNING if diag_cnt > 0 else ui.Tone.NEUTRAL)
-                                )
-                                if ui.toolbar_button(
-                                    ui.Icon.SPARKLES,
-                                    label=lsp_lbl,
-                                    tone=lsp_tone,
-                                    tooltip="Toggle Markdown LSP Diagnostics & Document Symbols",
-                                ):
-                                    _show_lsp_panel = not _show_lsp_panel
+                                    _append_snippet(
+                                        "| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n",
+                                        block=True,
+                                        blank_line_before=True,
+                                    )
 
-                        # 3) Document Header + Progressive-Disclosure Properties & Wiki-Link Rename
+                        # 3) Document Header + Progressive-Disclosure Properties
                         note_deleted = False
-                        saved_title = str(active_note.get("title") or "")
                         with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER, wrap=True):
                             new_t = rtl_input("note_meta_title", _buf_title, placeholder="Note title", width=ui.GROW())
                             if new_t != _buf_title:
                                 _buf_title = new_t
                                 _dirty = True
-
-                            if (
-                                state.markdown_lsp_enabled
-                                and saved_title.strip()
-                                and _buf_title.strip()
-                                and saved_title.strip() != _buf_title.strip()
-                            ):
-                                if ui.button(
-                                    "Rename [[Links]]",
-                                    icon=ui.Icon.REFRESH_CW,
-                                    size=ui.ControlSize.SM,
-                                    variant=ui.ButtonVariant.SECONDARY,
-                                    tooltip=f"Update [[{saved_title}]] -> [[{_buf_title.strip()}]] across all project notes",
-                                ):
-                                    _flush_save(state)
-                                    n_upd, l_upd = rename_wikilinks_across_project(state.db, pid, saved_title, _buf_title.strip())
-                                    notes = state.db.list_notes(pid)
-                                    notes_by_id = {n["id"]: n for n in notes}
-                                    active_note = notes_by_id.get(_loaded_note_id, active_note)
-                                    state.notify(
-                                        f"Renamed {l_upd} wiki-link(s) across {n_upd} note(s)",
-                                        ui.Tone.SUCCESS if l_upd else ui.Tone.INFO,
-                                    )
 
                             ui.badge(f"📁 {_buf_folder or 'General'}", tone=ui.Tone.NEUTRAL)
                             for tg in active_note["tags_list"][:3]:
@@ -707,10 +542,6 @@ def draw_notes(state: HibiState) -> None:
 
                                     with ui.id_scope("note_ed_engine_chip"):
                                         _use_code_editor = ui.chip("Monospace Code", _use_code_editor)
-                                    with ui.id_scope("note_lsp_chip"):
-                                        lsp_toggle = ui.chip("Markdown LSP", state.markdown_lsp_enabled)
-                                        if lsp_toggle != state.markdown_lsp_enabled:
-                                            state.set_markdown_lsp_enabled(lsp_toggle)
                                     if state.notes_mode == 2:
                                         with ui.id_scope("note_outline_chip"):
                                             _show_outline = ui.chip("Show Outline", _show_outline)
@@ -785,34 +616,21 @@ def draw_notes(state: HibiState) -> None:
                                     state.workspace_tab = 2
                                     state.current_view = "workspace"
 
-                            # --- Live Markdown LSP Completion Strip (triggered at cursor: [[, ](#, #tag, @task, ```, /) ---
-                            if completions:
-                                _draw_lsp_completion_bar(state, pid, completions)
-
-                            # --- Live Markdown LSP Hover & Go-to-Definition Card ---
-                            if hover_info is not None:
-                                _draw_lsp_hover_bar(state, hover_info, notes_by_id, pid)
-
-                            # 4) Editor / Split / Reader Body (Clean Open Gap — No ui.split Divider Line!)
-                            extra_bars = (
-                                (80.0 if _show_note_props else 0.0)
-                                + (220.0 if _show_lsp_panel else 0.0)
-                                + (56.0 if completions else 0.0)
-                                + (56.0 if hover_info is not None else 0.0)
-                            )
+                            # 4) Editor / Split / Reader Body
+                            extra_bars = 80.0 if _show_note_props else 0.0
                             ed_h = max(280.0, vh - 375.0 - extra_bars)
                             if state.notes_mode == 0:
                                 _draw_markdown_input(_loaded_note_id, width=ui.FILL, height=ed_h)
                             elif state.notes_mode == 1:
                                 with ui.row(width=ui.FILL, height=ed_h, gap=20, align=ui.Align.STRETCH):
                                     _draw_markdown_input(_loaded_note_id, width=ui.GROW(), height=ed_h)
-                                    _draw_markdown_preview(state, _loaded_note_id, notes, width=ui.GROW(), height=ed_h)
+                                    _draw_markdown_preview(state, _loaded_note_id, notes, pid, width=ui.GROW(), height=ed_h)
                             else:
                                 with ui.row(width=ui.FILL, height=ed_h, gap=20, align=ui.Align.STRETCH):
-                                    _draw_markdown_preview(state, _loaded_note_id, notes, width=ui.GROW(), height=ed_h)
+                                    _draw_markdown_preview(state, _loaded_note_id, notes, pid, width=ui.GROW(), height=ed_h)
                                     headings = _extract_headings(_buf_content)
                                     if _show_outline and headings:
-                                        with ui.card(width=255, height=ed_h, pad=18, gap=10):
+                                        with ui.card(width=outline_w, height=ed_h, pad=16, gap=10):
                                             ui.heading("Outline", level=4)
                                             ui.separator()
                                             with ui.scroll("note_outline_sc", width=ui.FILL, height=ui.FILL):
@@ -829,14 +647,10 @@ def draw_notes(state: HibiState) -> None:
                                                                     state.notes_mode = 1
                                                                     _pending_goto = (h_ln, 1)
 
-                            # --- Collapsible Markdown LSP Diagnostics & Document Symbols Panel ---
-                            if _show_lsp_panel and state.markdown_lsp_enabled:
-                                _draw_lsp_inspector_panel(state, pid, lsp_analysis)
-
                             if _auto_save and _dirty:
                                 _flush_save(state)
 
-                            # 5) Studio Status Bar (with LSP status, cursor Ln/Col & issue count)
+                            # 5) Studio Status Bar
                             words = len(_buf_content.split())
                             lines_cnt = max(1, _buf_content.count("\n") + 1)
                             read_mins = max(1, round(words / 200))
@@ -848,191 +662,14 @@ def draw_notes(state: HibiState) -> None:
                                 )
                                 if linked_path:
                                     ui.status_bar_text(f"📄 {Path(linked_path).name}")
-                                if state.markdown_lsp_enabled:
-                                    srv = f"MD-LSP + {lsp_analysis.external_server}" if lsp_analysis.external_server else "MD-LSP"
-                                    if diag_cnt > 0:
-                                        ui.status_bar_text(f"⚡ {srv} · ⚠ {diag_cnt} issue(s)", tone=ui.Tone.WARNING)
-                                    else:
-                                        ui.status_bar_text(f"⚡ {srv} · ✓ Clean", tone=ui.Tone.SUCCESS)
                                 ui.status_bar_spacer()
                                 if _use_code_editor and state.notes_mode != 2 and not has_rtl_chars(_buf_content):
                                     ui.status_bar_text(f"Ln {_ed_line}, Col {_ed_col}")
                                 ui.status_bar_text(f"{words} words · {lines_cnt} lines · ~{read_mins} min read")
 
 
-def _accept_completion_item(state: HibiState, pid: str, item: MarkdownCompletionItem) -> None:
-    global _buf_content, _dirty, _pending_select_byte
-    if item.create_note_title:
-        existing = [
-            n for n in state.db.list_notes(pid)
-            if str(n.get("title") or "").strip().casefold() == item.create_note_title.casefold()
-        ]
-        if not existing:
-            state.db.add_note(
-                pid,
-                title=item.create_note_title,
-                folder=_buf_folder or "General",
-                content=f"# {item.create_note_title}\n\n",
-                tags=[],
-            )
-            state.notify(f"Created linked note '{item.create_note_title}'", ui.Tone.SUCCESS)
-
-    new_txt, new_cursor_b = apply_completion(_buf_content, item)
-    _buf_content = new_txt
-    _dirty = True
-    _pending_select_byte = new_cursor_b
-
-
-def _draw_lsp_completion_bar(state: HibiState, pid: str, items: list[MarkdownCompletionItem]) -> None:
-    with ui.card(id="notes_lsp_completions_card", width=ui.FILL, pad=10, gap=8, border_color=ui.Color.ACCENT):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
-            ui.icon(ui.Icon.SPARKLES, size=15, color=ui.Color.ACCENT)
-            ui.badge("LSP Complete", tone=ui.Tone.ACCENT)
-            for idx, item in enumerate(items[:6]):
-                with ui.id_scope(f"md_cmp_{idx}_{item.label}"):
-                    if ui.button(
-                        item.label[:30],
-                        size=ui.ControlSize.SM,
-                        variant=ui.ButtonVariant.SECONDARY if idx == 0 else ui.ButtonVariant.OUTLINE,
-                        tooltip=f"{item.detail}  (Click or Ctrl+Space for first)",
-                    ):
-                        _accept_completion_item(state, pid, item)
-            ui.spacer()
-            ui.muted("Ctrl+Space accepts first · type [[, ](#, #tag, @task, ```, or /")
-
-
-def _draw_lsp_hover_bar(
-    state: HibiState,
-    hover: MarkdownHoverInfo,
-    notes_by_id: dict[str, dict],
-    pid: str,
-) -> None:
-    is_missing = bool(hover.missing_note_title)
-    with ui.card(
-        id="notes_lsp_hover_card",
-        width=ui.FILL,
-        pad=10,
-        gap=6,
-        border_color=ui.Color.WARNING if is_missing else ui.Color.BORDER,
-        muted=True,
-    ):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, wrap=True):
-            ui.badge("LSP Hover", tone=ui.Tone.WARNING if is_missing else ui.Tone.INFO)
-            ui.label(hover.title)
-            ui.muted(f"— {hover.subtitle}")
-            if hover.body:
-                ui.muted(f"· {hover.body[:78]}")
-            ui.spacer()
-            with ui.id_scope("lsp_hover_actions"):
-                if is_missing:
-                    if ui.button(
-                        f"Create '{hover.missing_note_title[:22]}'",
-                        icon=ui.Icon.PLUS,
-                        size=ui.ControlSize.SM,
-                        variant=ui.ButtonVariant.PRIMARY,
-                    ):
-                        _navigate_hover_target(state, hover, notes_by_id, pid)
-                elif hover.target_note_id or hover.kind == "url":
-                    btn_lbl = "Jump to Section (F12)" if hover.target_note_id == _loaded_note_id else "Open Definition (F12)"
-                    if hover.kind == "url":
-                        btn_lbl = "Open URL"
-                    if ui.button(
-                        btn_lbl,
-                        icon=ui.Icon.EXTERNAL_LINK,
-                        size=ui.ControlSize.SM,
-                        variant=ui.ButtonVariant.OUTLINE,
-                    ):
-                        _navigate_hover_target(state, hover, notes_by_id, pid)
-
-
-def _draw_lsp_inspector_panel(state: HibiState, pid: str, analysis: MarkdownDocumentAnalysis) -> None:
-    global _lsp_panel_tab, _buf_content, _dirty, _pending_goto, _show_lsp_panel
-    diags = analysis.diagnostics
-    syms = analysis.symbols
-
-    with ui.card(id="notes_lsp_inspector_card", width=ui.FILL, pad=16, gap=10):
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
-            ui.icon(ui.Icon.SPARKLES, size=17, color=ui.Color.ACCENT)
-            _lsp_panel_tab = ui.segmented(
-                "notes_lsp_panel_tabs",
-                [f"Diagnostics ({len(diags)})", f"Document Symbols ({len(syms)})"],
-                _lsp_panel_tab,
-            )
-            if analysis.external_server:
-                ui.badge(f"stdio: {analysis.external_server}", tone=ui.Tone.SUCCESS)
-            else:
-                ui.badge("Built-in Workspace MD-LSP", tone=ui.Tone.ACCENT)
-            ui.spacer()
-            if ui.icon_button(ui.Icon.X, tooltip="Close LSP Panel"):
-                _show_lsp_panel = False
-
-        with ui.scroll("notes_lsp_panel_scroll", width=ui.FILL, height=150.0):
-            with ui.column(width=ui.FILL, gap=6):
-                if _lsp_panel_tab == 0:
-                    if not diags:
-                        ui.muted("✓ Zero Markdown diagnostics — all links, headings, code fences, and tables are valid.")
-                    else:
-                        for idx, d in enumerate(diags):
-                            tone = (
-                                ui.Tone.DANGER
-                                if d.severity == DiagnosticSeverity.ERROR
-                                else (ui.Tone.WARNING if d.severity == DiagnosticSeverity.WARNING else ui.Tone.INFO)
-                            )
-                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
-                                ui.badge(f"L{d.line}:{d.column}", tone=tone)
-                                ui.label(d.message)
-                                ui.muted(f"[{d.code}]")
-                                ui.spacer()
-                                with ui.id_scope(f"lsp_diag_act_{idx}_{d.line}"):
-                                    if d.quick_fix_kind == "create_note" and d.quick_fix_arg:
-                                        if ui.button(
-                                            f"+ Create '{d.quick_fix_arg[:18]}'",
-                                            size=ui.ControlSize.SM,
-                                            variant=ui.ButtonVariant.SECONDARY,
-                                        ):
-                                            state.db.add_note(
-                                                pid,
-                                                title=d.quick_fix_arg,
-                                                folder=_buf_folder or "General",
-                                                content=f"# {d.quick_fix_arg}\n\n",
-                                                tags=[],
-                                            )
-                                            state.notify(f"Created missing note '{d.quick_fix_arg}'", ui.Tone.SUCCESS)
-                                    elif d.quick_fix_kind in ("close_fence", "fill_heading"):
-                                        if ui.button("Quick Fix", size=ui.ControlSize.SM, variant=ui.ButtonVariant.SECONDARY):
-                                            fixed = apply_quick_fix(_buf_content, d)
-                                            if fixed is not None:
-                                                _buf_content = fixed
-                                                _dirty = True
-                                    if ui.button("Jump", size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
-                                        if state.notes_mode == 2:
-                                            state.notes_mode = 1
-                                        _pending_goto = (d.line, d.column)
-                else:
-                    if not syms:
-                        ui.muted("No headings, code blocks, checklists, or wiki-links in this document yet.")
-                    else:
-                        for idx, s in enumerate(syms):
-                            indent = float(max(0, s.level - 1) * 12) if s.kind == "heading" else 0.0
-                            badge_tone = (
-                                ui.Tone.ACCENT
-                                if s.kind == "heading"
-                                else (ui.Tone.INFO if s.kind == "wikilink" else ui.Tone.NEUTRAL)
-                            )
-                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, pad_left=indent):
-                                ui.badge(s.detail or s.kind, tone=badge_tone)
-                                ui.label(s.name)
-                                ui.spacer()
-                                ui.muted(f"L{s.line}")
-                                with ui.id_scope(f"lsp_sym_jmp_{idx}_{s.line}"):
-                                    if ui.button("Go", size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
-                                        if state.notes_mode == 2:
-                                            state.notes_mode = 1
-                                        _pending_goto = (s.line, s.column)
-
-
 def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: float = 420.0) -> None:
-    global _buf_content, _dirty, _ed_cursor_byte, _ed_line, _ed_col, _ed_focused
+    global _buf_content, _dirty, _ed_cursor_byte, _ed_line, _ed_col
     global _pending_goto, _pending_select_byte
     # Automatically use shaped rtl_textarea whenever Persian/Arabic text is present so letters always join
     if _use_code_editor and not has_rtl_chars(_buf_content):
@@ -1050,7 +687,6 @@ def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: flo
         _ed_cursor_byte = int(ed_res.cursor)
         _ed_line = max(1, int(ed_res.line))
         _ed_col = max(1, int(ed_res.column))
-        _ed_focused = bool(ed_res.focused)
 
         if _pending_goto is not None:
             ln, col = _pending_goto
@@ -1078,6 +714,7 @@ def _draw_markdown_preview(
     state: HibiState,
     note_id: str,
     notes: list[dict],
+    pid: str,
     width: ui.SizeLike = ui.FILL,
     height: float = 420.0,
 ) -> None:
@@ -1087,32 +724,69 @@ def _draw_markdown_preview(
             if not _buf_content.strip():
                 ui.muted("Empty note — type Markdown on the left to see live rendered formatting.")
             else:
-                md_res = ui.markdown(f"note_md_render_{note_id}", _buf_content, width=ui.FILL)
+                md_res = render_markdown(
+                    f"note_md_render_{note_id}",
+                    _buf_content,
+                    width=ui.FILL,
+                    direction=state.direction,
+                )
                 if md_res.task_toggled:
-                    _buf_content = ui.markdown_apply_task(_buf_content, md_res)
+                    _buf_content = markdown_apply_task(_buf_content, md_res)
                     _dirty = True
                 if md_res.link:
                     lnk = md_res.link.strip()
                     if lnk.startswith("#"):
-                        h_map = extract_heading_map(_buf_content)
+                        h_map = extract_heading_lines(_buf_content)
                         slug = slugify_heading(lnk[1:])
-                        hit = h_map.get(lnk[1:].lower()) or h_map.get(slug)
-                        if hit:
+                        hit_line = h_map.get(lnk[1:].lower()) or h_map.get(slug)
+                        if hit_line:
                             if state.notes_mode == 2:
                                 state.notes_mode = 1
-                            _pending_goto = (hit[0], 1)
-                    else:
-                        stem_cf = Path(lnk).stem.casefold()
-                        matched = next(
-                            (
-                                n for n in notes
-                                if str(n.get("title") or "").strip().casefold() in (lnk.casefold(), stem_cf)
-                            ),
-                            None,
-                        )
-                        if matched is not None and not lnk.startswith(("http://", "https://", "mailto:")):
+                            _pending_goto = (hit_line, 1)
+                    elif lnk.startswith("task:"):
+                        tid = lnk[5:].strip()
+                        if tid:
                             if _dirty and _loaded_note_id:
                                 _flush_save(state)
-                            _load_note_into_buffer(matched)
+                            state.selected_task_id = tid
+                            state.current_view = "tasks"
+                    elif md_res.is_wikilink or lnk.startswith("wikilink:"):
+                        matched, anchor = resolve_wikilink_note(lnk, notes)
+                        if matched is not None:
+                            if _dirty and _loaded_note_id:
+                                _flush_save(state)
+                            goto_ln = 0
+                            if anchor:
+                                h_map = extract_heading_lines(str(matched.get("content") or ""))
+                                goto_ln = h_map.get(anchor.lower()) or h_map.get(slugify_heading(anchor)) or 0
+                            _load_note_into_buffer(matched, goto_line=goto_ln)
+                        else:
+                            raw_t = lnk.removeprefix("wikilink:").split("#", 1)[0].strip()
+                            if raw_t:
+                                if _dirty and _loaded_note_id:
+                                    _flush_save(state)
+                                new_nid = state.db.add_note(
+                                    pid,
+                                    title=raw_t,
+                                    folder=_buf_folder or "General",
+                                    content=f"# {raw_t}\n\n",
+                                    tags=[],
+                                )
+                                created = state.db.get_note(new_nid)
+                                if created:
+                                    _load_note_into_buffer(created)
+                                    state.notify(f"Created linked note '{raw_t}'", ui.Tone.SUCCESS)
+                    elif not lnk.startswith(("http://", "https://", "mailto:")):
+                        matched, anchor = resolve_wikilink_note(lnk, notes)
+                        if matched is not None:
+                            if _dirty and _loaded_note_id:
+                                _flush_save(state)
+                            goto_ln = 0
+                            if anchor:
+                                h_map = extract_heading_lines(str(matched.get("content") or ""))
+                                goto_ln = h_map.get(anchor.lower()) or h_map.get(slugify_heading(anchor)) or 0
+                            _load_note_into_buffer(matched, goto_line=goto_ln)
                         else:
                             ui.open_url(lnk)
+                    else:
+                        ui.open_url(lnk)

@@ -1465,7 +1465,7 @@ class LazyGitFullRouteTests(unittest.TestCase):
                 db.conn.close()
 
 
-class UiScaleScrollAndMarkdownLspTests(unittest.TestCase):
+class UiScaleScrollAndMarkdownRenderingTests(unittest.TestCase):
     def test_ui_scale_ctrl_plus_minus_and_zero_shortcuts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "scale_keys.db")
@@ -1593,202 +1593,173 @@ class UiScaleScrollAndMarkdownLspTests(unittest.TestCase):
                 app.close()
                 db.conn.close()
 
-    def test_markdown_lsp_diagnostics_completions_hover_format_and_stdio_bridge(self) -> None:
-        import sys
-        import time
-        from hibi.markdown_lsp import (
-            ExternalMarkdownLspClient,
-            analyze_markdown,
-            apply_completion,
-            apply_quick_fix,
-            char_index_to_byte_offset,
-            complete_at_cursor,
-            format_markdown,
-            hover_at_cursor,
-            rename_wikilinks_across_project,
+    def test_markdown_lsp_removed_and_markdown_spacing_and_rendering_fixed(self) -> None:
+        import importlib.util
+        from hibi.markdown_view import (
+            CalloutBlock,
+            FrontmatterBlock,
+            HeadingBlock,
+            ListBlock,
+            MarkdownViewResult,
+            TableBlock,
+            _tokenize_spans_to_clusters,
+            extract_heading_lines,
+            markdown_apply_task,
+            parse_inline_spans,
+            parse_markdown_document,
+            resolve_wikilink_note,
         )
         import hibi.views.notes as notes_view
+        import hibi.views.tasks as tasks_view
+
+        # 1) Markdown LSP module & state attributes are completely removed
+        self.assertIsNone(importlib.util.find_spec("hibi.markdown_lsp"))
 
         with tempfile.TemporaryDirectory() as tmp:
-            db = Database(Path(tmp) / "md_lsp.db")
-            pid = db.add_project("lsp-proj", tmp)
+            db = Database(Path(tmp) / "md_render.db")
+            pid = db.add_project("md-proj", tmp)
+            state = HibiState(db=db)
+            self.assertFalse(hasattr(state, "markdown_lsp_enabled"))
+            self.assertFalse(hasattr(state, "markdown_lsp_cmd"))
+            self.assertFalse(hasattr(state, "trigger_format_note"))
+
+            # 2) YAML frontmatter, HTML comments, GFM callouts, tables with [[Target|Alias]], and nested checklists
+            doc = (
+                "---\n"
+                "title: Architecture Spec\n"
+                "tags: [docs, design]\n"
+                "---\n"
+                "# Architecture Spec\n\n"
+                "Inline (`code`), **bold**, *italic*, snake_case_var, and [[Design Spec|Custom Alias]].\n\n"
+                "- [ ] Linked step <!-- task:abc12345 --> with `<!-- kept -->`\n"
+                "  - [x] Nested done step\n\n"
+                "> [!WARNING] Migration Notice\n"
+                "> Back up SQLite before upgrading.\n\n"
+                "| Module | Pipe Code | Wiki Pipe |\n"
+                "| --- | :---: | ---: |\n"
+                "| `db.py` | `a | b` | See [[Design Spec|Spec]] |\n"
+            )
+            blocks = parse_markdown_document(doc)
+            self.assertIsInstance(blocks[0], FrontmatterBlock)
+            self.assertEqual(dict(blocks[0].items)["title"], "Architecture Spec")
+            # Frontmatter must NOT become a Setext H2 heading
+            self.assertIsInstance(blocks[1], HeadingBlock)
+            self.assertEqual(blocks[1].level, 1)
+            self.assertEqual(blocks[1].text, "Architecture Spec")
+            self.assertEqual(extract_heading_lines(doc)["architecture-spec"], 5)
+
+            # HTML comments stripped outside backticks while keeping backtick code intact & exact source_line
+            list_blk = next(b for b in blocks if isinstance(b, ListBlock))
+            self.assertTrue(list_blk.tight)
+            top_item = list_blk.items[0]
+            self.assertEqual(top_item.source_line, 8)
+            self.assertNotIn("task:abc12345", " ".join(top_item.lead_lines))
+            self.assertIn("`<!-- kept -->`", " ".join(top_item.lead_lines))
+            sub_list = next(b for b in top_item.children if isinstance(b, ListBlock))
+            self.assertEqual(sub_list.items[0].source_line, 9)
+            self.assertTrue(sub_list.items[0].checked)
+
+            # Toggling task checkbox updates exact line in frontmatter-prefixed document
+            toggled_doc = markdown_apply_task(
+                doc,
+                MarkdownViewResult(task_toggled=True, task_line=top_item.source_line, task_checked=True),
+            )
+            self.assertIn("- [x] Linked step <!-- task:abc12345 -->", toggled_doc)
+
+            # GFM Callout & Table with unescaped pipe inside [[Design Spec|Spec]] and `a | b`
+            callout_blk = next(b for b in blocks if isinstance(b, CalloutBlock))
+            self.assertEqual(callout_blk.kind, "WARNING")
+            self.assertEqual(callout_blk.title, "Migration Notice")
+
+            tbl_blk = next(b for b in blocks if isinstance(b, TableBlock))
+            self.assertEqual(tbl_blk.alignments, ("left", "center", "right"))
+            self.assertEqual(tbl_blk.rows[0][1], "`a | b`")
+            self.assertEqual(tbl_blk.rows[0][2], "See [[Design Spec|Spec]]")
+
+            # 3) Word-cluster inline spacing: (`code`), keeps '(', 'code', '),' in ONE cluster & snake_case stays plain
+            inline_spans = parse_inline_spans("Check (`code`), snake_case_var, and [[Folder/Design Spec#Model|Alias]].")
+            self.assertFalse(any(sp.italic for sp in inline_spans))
+            wl_span = next(sp for sp in inline_spans if sp.is_wikilink)
+            self.assertEqual(wl_span.text, "Alias")
+            self.assertEqual(wl_span.link, "wikilink:Folder/Design Spec#Model")
+
+            ctx_m = ui.UI(width=800, height=600)
+            clusters, _ = _tokenize_spans_to_clusters(
+                ctx_m,
+                inline_spans,
+                base_font_size=14.0,
+                heading_level=0,
+                max_line_w=600.0,
+                is_rtl=False,
+                scale=1.0,
+            )
+            # Cluster 1 must group '(', 'code', and '),' contiguously without splitting punctuation away
+            code_cluster = clusters[1]
+            self.assertEqual([p.text for p in code_cluster.pieces], ["(", "code", "),"])
+            self.assertLessEqual(code_cluster.pieces[1].margin_l, 1.0)
+            self.assertLessEqual(code_cluster.pieces[1].margin_r, 1.0)
+
+            # 4) Toolbar block snippet insertion adds proper blank-line separation mid-line
             n_spec = db.add_note(
                 pid,
                 title="Design Spec",
-                folder="Architecture",
-                content="# Design Spec\n\nCore architecture summary.\n\n## Data Model\nSQLite WAL tables.\n",
-                tags=["design"],
+                folder="Folder",
+                content="# Design Spec\n\n## Model\nDetails.",
+                tags=["docs"],
             )
-            tid = db.add_task(pid, "Implement LSP diagnostics", priority="high", col="todo", tags=["docs"])
+            matched_n, anchor = resolve_wikilink_note("wikilink:Folder/Design Spec#Model", db.list_notes(pid))
+            self.assertIsNotNone(matched_n)
+            self.assertEqual(matched_n["id"], n_spec)
+            self.assertEqual(anchor, "Model")
 
-            doc = (
-                "# Main Doc\n\n"
-                "### Skipped Level\n\n"
-                "Valid: [[Design Spec#Data Model|Model]] and `[[Ignored In Inline Code]]`.\n"
-                "Broken: [[Missing Target]] and [[Design Spec#NoSuchHeading]].\n"
-                "Links: [bad frag](#missing-anchor) and [empty]() and [gone](nope.md).\n"
-                "Task ref: [task:ghost_task] and [task:" + tid + "].\n\n"
-                "| Col1 | Col2 |\n"
-                "| --- | --- |\n"
-                "| only_one_cell |\n\n"
-                "```python\n"
-                "# [[Ignored Inside Code Fence]]\n"
-                "x = 1\n"
-            )
-            notes = db.list_notes(pid)
-            tasks = db.list_tasks(pid)
-            analysis = analyze_markdown(
-                doc,
-                current_note_id="",
-                repo_path=tmp,
-                project_notes=notes,
-                project_tasks=tasks,
-            )
-            codes = {d.code for d in analysis.diagnostics}
-            self.assertIn("MD001/heading-increment", codes)
-            self.assertIn("hibi/unresolved-wikilink", codes)
-            self.assertIn("hibi/unresolved-wikilink-heading", codes)
-            self.assertIn("MD051/link-fragments", codes)
-            self.assertIn("MD042/no-empty-links", codes)
-            self.assertIn("hibi/missing-file-link", codes)
-            self.assertIn("hibi/stale-task-ref", codes)
-            self.assertIn("MD056/table-column-count", codes)
-            self.assertIn("MD031/unclosed-fence", codes)
-            # Ensure inline code and fenced code wiki-links were NOT reported
-            messages = "\n".join(d.message for d in analysis.diagnostics)
-            self.assertNotIn("Ignored In Inline Code", messages)
-            self.assertNotIn("Ignored Inside Code Fence", messages)
+            notes_view._buf_content = "Existing paragraph without newline."
+            notes_view._use_code_editor = True
+            notes_view._ed_cursor_byte = len(notes_view._buf_content.encode("utf-8"))
+            notes_view._append_snippet("## Heading 2\n", block=True, blank_line_before=True)
+            self.assertEqual(notes_view._buf_content, "Existing paragraph without newline.\n\n## Heading 2\n")
 
-            # Quick-fix closes the unclosed fence
-            fence_diag = next(d for d in analysis.diagnostics if d.code == "MD031/unclosed-fence")
-            fixed_doc = apply_quick_fix(doc, fence_diag)
-            self.assertIsNotNone(fixed_doc)
-            assert fixed_doc is not None
-            self.assertTrue(fixed_doc.endswith("```\n"))
-
-            # Multi-byte UTF-8 cursor completion: Japanese + Persian prefix before `[[Des`
-            utf8_doc = "日々 یادداشت — see [[Des"
-            cur_b = char_index_to_byte_offset(utf8_doc, len(utf8_doc))
-            cmp_items = complete_at_cursor(
-                utf8_doc,
-                cur_b,
-                project_notes=notes,
-                project_tags=["design", "urgent"],
-                project_tasks=tasks,
-            )
-            self.assertTrue(any(it.insert_text == "[[Design Spec]]" for it in cmp_items))
-            picked = next(it for it in cmp_items if it.insert_text == "[[Design Spec]]")
-            merged, new_cur_b = apply_completion(utf8_doc, picked)
-            self.assertEqual(merged, "日々 یادداشت — see [[Design Spec]]")
-            self.assertEqual(new_cur_b, len(merged.encode("utf-8")))
-
-            # Heading completion inside `[[Design Spec#`
-            sec_doc = "Jump [[Design Spec#dat"
-            sec_items = complete_at_cursor(sec_doc, len(sec_doc.encode("utf-8")), project_notes=notes)
-            self.assertTrue(any("[[Design Spec#data-model]]" == it.insert_text for it in sec_items))
-
-            # Tag, @task, ```lang, and /slash snippet completions
-            tag_items = complete_at_cursor("Tagged #des", len("Tagged #des"), project_tags=["design", "ops"])
-            self.assertEqual(tag_items[0].insert_text, "#design ")
-            task_items = complete_at_cursor("@Implement", len("@Implement"), project_tasks=tasks)
-            self.assertIn(f"<!-- task:{tid} -->", task_items[0].insert_text)
-            lang_items = complete_at_cursor("```py", len("```py"))
-            self.assertTrue(lang_items[0].label.startswith("```python"))
-            slash_items = complete_at_cursor("/tab", len("/tab"))
-            self.assertEqual(slash_items[0].label, "/table")
-
-            # Hover & Go-to-Definition resolution
-            hover_pos = doc.index("Design Spec#Data Model") + 3
-            hv = hover_at_cursor(
-                doc,
-                char_index_to_byte_offset(doc, hover_pos),
-                project_notes=notes,
-                project_tasks=tasks,
-            )
-            self.assertIsNotNone(hv)
-            assert hv is not None
-            self.assertEqual(hv.target_note_id, n_spec)
-            self.assertEqual(hv.target_line, 5)
-
-            # Document formatting aligns GFM tables & normalizes checklists without touching fenced code
-            messy = "#   Title  \n* [X]   ship it  \n\n\n\n| A | LongerHeader |\n|---|---|\n| 1 | 2 |\n\n```py\nx =   1\n```\n"
-            formatted = format_markdown(messy)
-            self.assertIn("# Title\n", formatted)
-            self.assertIn("- [x] ship it\n", formatted)
-            self.assertIn("| A   | LongerHeader |", formatted)
-            self.assertIn("x =   1", formatted)
-
-            # Project-wide wiki-link rename
-            n_ref = db.add_note(
+            # 5) Headless UI render across Notes (Split, Reader @ 1.25x, RTL), Tasks Inspector, and Workspace
+            n_rich = db.add_note(pid, title="Rich Note", folder="Architecture", content=doc, tags=["docs"])
+            n_rtl = db.add_note(
                 pid,
-                title="Referrer",
-                folder="Docs",
-                content="Check [[Design Spec]] and [[Design Spec#Data Model|Model]]\n```\n[[Design Spec]]\n```\n",
+                title="یادداشت فارسی",
+                folder="RTL",
+                content="# عنوان فارسی\n\nمتن با **تاکید** و `کد` و [[Design Spec|مشخصات]].\n\n- [ ] گام اول\n",
             )
-            n_upd, l_upd = rename_wikilinks_across_project(db, pid, "Design Spec", "System Architecture")
-            self.assertEqual((n_upd, l_upd), (1, 2))
-            updated_ref = db.get_note(n_ref)["content"]
-            self.assertIn("[[System Architecture]]", updated_ref)
-            self.assertIn("[[System Architecture#Data Model|Model]]", updated_ref)
-            # Fenced block inside Referrer remained untouched!
-            self.assertIn("```\n[[Design Spec]]\n```", updated_ref)
+            tid = db.add_task(pid, "Task with Markdown", description=doc, col="in_progress")
 
-            # Real JSON-RPC 2.0 over stdio bridge test using a mock stdio LSP script
-            mock_srv = Path(tmp) / "mock_md_lsp.py"
-            mock_srv.write_text(
-                "import json, sys\n"
-                "def send(obj):\n"
-                "    b = json.dumps(obj).encode('utf-8')\n"
-                "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
-                "    sys.stdout.buffer.flush()\n"
-                "while True:\n"
-                "    ln = sys.stdin.buffer.readline()\n"
-                "    if not ln: break\n"
-                "    n = int(ln.decode().split(':')[1].strip())\n"
-                "    sys.stdin.buffer.readline()\n"
-                "    msg = json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
-                "    if msg.get('method') == 'initialize':\n"
-                "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'capabilities': {}}})\n"
-                "    elif msg.get('method') in ('textDocument/didOpen', 'textDocument/didChange'):\n"
-                "        uri = msg['params']['textDocument']['uri']\n"
-                "        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {\n"
-                "            'uri': uri,\n"
-                "            'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 5}}, 'severity': 2, 'code': 'ext-01', 'source': 'mock-marksman', 'message': 'External stdio LSP diagnostic'}]\n"
-                "        }})\n",
-                encoding="utf-8",
-            )
-            client = ExternalMarkdownLspClient()
-            try:
-                cmd_str = f"{sys.executable} {mock_srv}"
-                self.assertTrue(client.ensure_started(tmp, custom_cmd=cmd_str))
-                uri = (Path(tmp) / "doc.md").resolve().as_uri()
-                ext_diags = []
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    ext_diags = client.sync_document(uri, "# Test\n")
-                    if ext_diags:
-                        break
-                    time.sleep(0.03)
-                self.assertEqual(len(ext_diags), 1)
-                self.assertEqual(ext_diags[0].message, "External stdio LSP diagnostic")
-                self.assertEqual(ext_diags[0].source, "mock-marksman")
-            finally:
-                client.stop()
-
-            # Headless UI render of Notes Studio with LSP Inspector Panel open
-            state = HibiState(db=db)
             state.select_project(pid)
-            state.current_view = "notes"
-            state.selected_note_id = n_ref
-            notes_view._show_lsp_panel = True
-            app = ui.App("Notes LSP UI Test", width=1360, height=860, headless=True)
+            app = ui.App("Markdown Render Test", width=1360, height=860, headless=True)
             try:
+                state.current_view = "notes"
+                state.selected_note_id = n_rich
+                state.notes_mode = 1
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.notes_mode = 2
+                state.set_ui_scale(1.25)
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.set_language("fa")
+                state.selected_note_id = n_rtl
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.set_language("en")
+                state.set_ui_scale(1.0)
+                state.current_view = "tasks"
+                state.selected_task_id = tid
+                tasks_view._insp_md_mode = 0
                 app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
-                notes_view._lsp_panel_tab = 1
+                tasks_view._insp_md_mode = 2
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+
+                state.current_view = "workspace"
+                state.workspace_tab = 0
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                state.workspace_tab = 3
                 app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
             finally:
-                notes_view._show_lsp_panel = False
-                notes_view._lsp_panel_tab = 0
+                tasks_view._insp_md_mode = 0
                 app.close()
                 db.conn.close()
 
