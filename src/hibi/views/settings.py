@@ -681,30 +681,33 @@ def _draw_fonts_and_interface_tab(state: HibiState) -> None:
 
         ui.separator()
 
-        # Font Scale
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=14, wrap=True):
+        # UI & Font Scale (Ctrl + / Ctrl - / Ctrl 0)
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
-                ui.label("Interface Font Scale")
-                ui.muted("Global text magnification across every view (0.80x – 1.60x).")
+                ui.label("UI & Font Scale  (Ctrl + / Ctrl - / Ctrl 0)")
+                ui.muted("Scales fonts, buttons, inputs, radii, and sidebar across every tab (0.80x – 1.60x).")
+            with ui.id_scope("ui_scale_step_btns"):
+                if ui.icon_button(ui.Icon.MINUS, tooltip="Zoom out (Ctrl+-)"):
+                    state.step_ui_scale(-0.05)
+                if ui.icon_button(ui.Icon.PLUS, tooltip="Zoom in (Ctrl+=)"):
+                    state.step_ui_scale(0.05)
             for preset_sc in (0.9, 1.0, 1.15, 1.25):
                 active_sc = abs(state.font_scale - preset_sc) < 0.01
                 with ui.id_scope(f"sc_chip_{preset_sc}"):
                     if ui.chip(f"{preset_sc:.2f}x", active_sc) and not active_sc:
-                        state.font_scale = preset_sc
-                        state.db.set_setting("font_scale", str(preset_sc))
+                        state.set_ui_scale(preset_sc, toast=True)
             scale = ui.slider(
-                "Font Scale",
+                "UI Scale",
                 state.font_scale,
                 0.8,
                 1.6,
                 step=0.05,
                 show_value=True,
                 format="%.2fx",
-                width=210,
+                width=195,
             )
             if abs(scale - state.font_scale) > 0.001:
-                state.font_scale = round(scale, 2)
-                state.db.set_setting("font_scale", str(state.font_scale))
+                state.set_ui_scale(scale, toast=False)
 
         ui.separator()
 

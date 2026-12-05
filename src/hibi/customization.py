@@ -794,11 +794,30 @@ def resolve_font_spec(
     clean = (spec or "").strip()
     if not clean:
         return None
-    if clean.startswith("file:"):
-        fp = Path(clean[5:].strip()).expanduser()
+    raw_file = clean[5:].strip() if clean.startswith("file:") else (clean if ("/" in clean or "\\" in clean or clean.lower().endswith((".ttf", ".otf", ".ttc"))) else "")
+    if raw_file:
+        fp = Path(raw_file).expanduser()
         if fp.is_file():
+            meta = read_sfnt_metadata(fp)
+            if meta is not None:
+                fam_low = meta[0].lower()
+                best_bold = fp
+                best_rank = _bold_rank(meta[1], fp.stem)
+                try:
+                    for sib in fp.parent.iterdir():
+                        if sib.suffix.lower() in (".ttf", ".otf") and sib.is_file():
+                            smeta = read_sfnt_metadata(sib)
+                            if smeta is not None and smeta[0].lower() == fam_low:
+                                br = _bold_rank(smeta[1], sib.stem)
+                                if br < best_rank:
+                                    best_rank = br
+                                    best_bold = sib
+                except OSError:
+                    pass
+                return str(fp), str(best_bold)
             return str(fp), str(fp)
-        return None
+        if clean.startswith("file:"):
+            return None
 
     fam_name = clean[7:].strip() if clean.startswith("family:") else clean
     if not fam_name:

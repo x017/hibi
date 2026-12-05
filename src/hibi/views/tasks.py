@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import date, timedelta
 import zlib
 import nexa as ui
+from nexa._context_var import get_current_ui
 
 from ..db import parse_iso_date
 from ..i18n import rtl_input, rtl_search, rtl_textarea, tr
+from ..markdown_view import markdown_apply_task, render_markdown, resolve_wikilink_note
 from ..state import HibiState, format_duration, hex_to_color
 from ..workspace import has_explicit_priority, parse_quick_add
 
@@ -164,7 +166,10 @@ def draw_tasks(state: HibiState) -> None:
 
     ms_kind_lbl = tr(state, "milestone") if state.is_rtl else f"⚑ {tr(state, 'milestone')}"
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=28, gap=16, direction=state.direction):
+    with (
+        ui.scroll("tasks_scroll", width=ui.FILL, height=ui.FILL),
+        ui.column(width=ui.FILL, pad=28, gap=16, direction=state.direction),
+    ):
         # --- Header Row (Title + Add Task / Milestone Button) ---
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=16, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
@@ -376,7 +381,9 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
         _load_inspector(selected_task)
 
     # Spacious Open-Gap Two-Pane Layout
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+    vh = float(get_current_ui().viewport_size.y)
+    pane_h = max(480.0, vh - (420.0 if _show_creator_drawer else 255.0))
+    with ui.row(width=ui.FILL, height=pane_h, gap=24, align=ui.Align.STRETCH):
         # Pane 1: Clickable Task & Milestone Cards
         with ui.scroll("todo_list_scroll", width=ui.GROW(52), height=ui.FILL):
             with ui.column(width=ui.FILL, gap=14, pad_bottom=10):
@@ -757,17 +764,31 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                             state.db.update_task(tid, description=_insp_md)
                                             _insp_step_input = ""
 
+                                def _handle_task_md_link(lnk: str, is_wl: bool) -> None:
+                                    if lnk.startswith("task:"):
+                                        target_tid = lnk[5:].strip()
+                                        target_t = state.db.get_task(target_tid) if target_tid else None
+                                        if target_t:
+                                            _load_inspector(target_t)
+                                    elif is_wl or lnk.startswith("wikilink:"):
+                                        matched, _ = resolve_wikilink_note(lnk, state.db.list_notes(pid))
+                                        if matched is not None:
+                                            state.selected_note_id = matched["id"]
+                                            state.current_view = "notes"
+                                    else:
+                                        ui.open_url(lnk)
+
                                 if _insp_md_mode == 0:
                                     with ui.card(width=ui.FILL, pad=16, muted=True):
                                         if not _insp_md.strip():
                                             ui.muted("No Markdown notes or checklist steps yet. Add a step above or switch to Markdown.")
                                         else:
-                                            md_res = ui.markdown("task_md_prev", _insp_md, width=ui.FILL)
+                                            md_res = render_markdown("task_md_prev", _insp_md, width=ui.FILL, direction=state.direction)
                                             if md_res.task_toggled:
-                                                _insp_md = ui.markdown_apply_task(_insp_md, md_res)
+                                                _insp_md = markdown_apply_task(_insp_md, md_res)
                                                 state.db.update_task(tid, description=_insp_md)
                                             if md_res.link:
-                                                ui.open_url(md_res.link)
+                                                _handle_task_md_link(md_res.link, md_res.is_wikilink)
                                 elif _insp_md_mode == 1:
                                     new_md = rtl_textarea(
                                         "task_md_edit",
@@ -795,12 +816,18 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
                                         with ui.card(width=ui.GROW(), height=210.0, pad=14, muted=True):
                                             with ui.scroll("task_md_split_sc", width=ui.FILL, height=ui.FILL):
                                                 if _insp_md.strip():
-                                                    md_res = ui.markdown("task_md_split_pr", _insp_md, width=ui.FILL, compact=True)
+                                                    md_res = render_markdown(
+                                                        "task_md_split_pr",
+                                                        _insp_md,
+                                                        width=ui.FILL,
+                                                        compact=True,
+                                                        direction=state.direction,
+                                                    )
                                                     if md_res.task_toggled:
-                                                        _insp_md = ui.markdown_apply_task(_insp_md, md_res)
+                                                        _insp_md = markdown_apply_task(_insp_md, md_res)
                                                         state.db.update_task(tid, description=_insp_md)
                                                     if md_res.link:
-                                                        ui.open_url(md_res.link)
+                                                        _handle_task_md_link(md_res.link, md_res.is_wikilink)
                                                 else:
                                                     ui.muted("Live interactive checklist preview")
 
@@ -864,7 +891,10 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
     int_to_task: dict[int, dict] = {}
     deferred_action: tuple[str, str, str] | None = None
 
-    with ui.kanban("hibi_kanban_board") as kb:
+    with (
+        ui.scroll("tasks_kanban_scroll", width=ui.FILL, horizontal=True),
+        ui.kanban("hibi_kanban_board") as kb,
+    ):
         for col_idx, (col_key, col_en) in enumerate(KANBAN_COLS):
             col_label = _kanban_col_label(state, col_key, col_en)
             col_tasks = [t for t in board_tasks if t["col"] == col_key]
@@ -1075,13 +1105,15 @@ def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
             )
         )
 
+    vh = float(get_current_ui().viewport_size.y)
+    gantt_h = max(420.0, float(len(gantt_items)) * 40.0 + 88.0, vh - 285.0)
     updated_tasks, clicked_idx = ui.gantt(
         "hibi_gantt",
         gantt_items,
         origin_ui,
         35,
         day_width=30.0,
-        height=ui.GROW(),
+        height=gantt_h,
         today=3,
     )
     for orig_t, upd in zip(tasks, updated_tasks):

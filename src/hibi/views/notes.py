@@ -3,11 +3,19 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 import re
+from typing import Optional
 import nexa as ui
 from nexa._context_var import get_current_ui
 
 from ..db import compute_markdown_checklist
 from ..i18n import has_rtl_chars, rtl_input, rtl_search, rtl_textarea, tr
+from ..markdown_view import (
+    extract_heading_lines,
+    markdown_apply_task,
+    render_markdown,
+    resolve_wikilink_note,
+    slugify_heading,
+)
 from ..state import HibiState
 
 
@@ -55,13 +63,20 @@ _note_search: str = ""
 _filter_tag_flags: list[bool] = []
 _folder_open_state: dict[str, bool] = {}
 _template_idx: int = 0
-_use_code_editor: bool = False
+_use_code_editor: bool = True
 _new_custom_tag: str = ""
 _show_outline: bool = True
 _show_note_props: bool = False
 
 _import_picker_open: bool = False
 _export_picker_open: bool = False
+
+# Editor cursor & navigation state
+_ed_cursor_byte: int = 0
+_ed_line: int = 1
+_ed_col: int = 1
+_pending_goto: Optional[tuple[int, int]] = None
+_pending_select_byte: Optional[int] = None
 
 
 def _sync_flags(flags: list[bool], n: int) -> list[bool]:
@@ -72,14 +87,20 @@ def _sync_flags(flags: list[bool], n: int) -> list[bool]:
     return flags
 
 
-def _load_note_into_buffer(note: dict) -> None:
+def _load_note_into_buffer(note: dict, *, goto_line: int = 0) -> None:
     global _loaded_note_id, _loaded_updated_at, _buf_title, _buf_folder, _buf_content, _dirty, _last_saved_label
+    global _ed_cursor_byte, _ed_line, _ed_col, _pending_goto
     _loaded_note_id = note["id"]
     _loaded_updated_at = note["updated_at"]
     _buf_title = note["title"]
     _buf_folder = note["folder"]
     _buf_content = note["content"]
     _dirty = False
+    _ed_cursor_byte = 0
+    _ed_line = max(1, goto_line) if goto_line > 0 else 1
+    _ed_col = 1
+    if goto_line > 0:
+        _pending_goto = (goto_line, 1)
     _last_saved_label = f"Saved · {note['updated_at'][-8:]}"
     if note["id"] not in _open_tab_ids:
         _open_tab_ids.append(note["id"])
@@ -119,26 +140,59 @@ def _flush_save(state: HibiState, sync_disk: bool = False) -> None:
         _last_saved_label = f"Saved · {ts}"
 
 
-def _append_snippet(snippet: str) -> None:
-    global _buf_content, _dirty
-    sep = "" if (not _buf_content or _buf_content.endswith("\n")) else "\n"
-    _buf_content = f"{_buf_content}{sep}{snippet}"
+def _append_snippet(snippet: str, *, block: bool = False, blank_line_before: bool = False) -> None:
+    global _buf_content, _dirty, _pending_select_byte
+    raw = _buf_content.encode("utf-8")
+    if _use_code_editor and not has_rtl_chars(_buf_content) and 0 <= _ed_cursor_byte <= len(raw):
+        before = raw[:_ed_cursor_byte].decode("utf-8", errors="replace")
+        after = raw[_ed_cursor_byte:].decode("utf-8", errors="replace")
+        prefix = ""
+        if block and before:
+            if blank_line_before:
+                if before.endswith("\n\n"):
+                    prefix = ""
+                elif before.endswith("\n"):
+                    prefix = "\n"
+                else:
+                    prefix = "\n\n"
+            elif not before.endswith("\n"):
+                prefix = "\n"
+        suffix = ""
+        if block and after and not after.startswith("\n") and not snippet.endswith("\n"):
+            suffix = "\n"
+
+        inserted = f"{prefix}{snippet}{suffix}"
+        _buf_content = f"{before}{inserted}{after}"
+        before_b = len(before.encode("utf-8"))
+        prefix_b = len(prefix.encode("utf-8"))
+        if snippet == "[[]]":
+            _pending_select_byte = before_b + prefix_b + 2
+        else:
+            _pending_select_byte = before_b + len(inserted.encode("utf-8"))
+    else:
+        if not _buf_content:
+            sep = ""
+        elif block and blank_line_before:
+            sep = "" if _buf_content.endswith("\n\n") else ("\n" if _buf_content.endswith("\n") else "\n\n")
+        else:
+            sep = "" if _buf_content.endswith("\n") else "\n"
+        _buf_content = f"{_buf_content}{sep}{snippet}"
     _dirty = True
 
 
-def _extract_headings(md: str) -> list[tuple[int, str]]:
-    headings: list[tuple[int, str]] = []
+def _extract_headings(md: str) -> list[tuple[int, str, int]]:
+    headings: list[tuple[int, str, int]] = []
     in_fence = False
-    for line in md.splitlines():
+    for line_no, line in enumerate(md.splitlines(), start=1):
         s = line.lstrip()
         if s.startswith(("```", "~~~")):
             in_fence = not in_fence
             continue
         if in_fence:
             continue
-        m = re.match(r"^(#{1,3})\s+(.+)$", line.strip())
+        m = re.match(r"^(#{1,4})\s+(.+)$", line.strip())
         if m:
-            headings.append((len(m.group(1)), m.group(2).strip()))
+            headings.append((len(m.group(1)), m.group(2).strip(), line_no))
     return headings
 
 
@@ -147,12 +201,14 @@ def draw_notes(state: HibiState) -> None:
     global _buf_title, _buf_folder, _buf_content, _dirty, _auto_save
     global _note_search, _filter_tag_flags, _template_idx, _use_code_editor, _new_custom_tag, _show_outline, _show_note_props
     global _import_picker_open, _export_picker_open
+    global _pending_goto
 
     proj = state.active_project
     if not proj:
         return
 
     pid = proj["id"]
+    repo_path = str(proj.get("repo_path") or "")
     if _loaded_proj_id != pid:
         _loaded_proj_id = pid
         _open_tab_ids = []
@@ -182,9 +238,21 @@ def draw_notes(state: HibiState) -> None:
             _flush_save(state)
             state.notify("Note saved", ui.Tone.SUCCESS)
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=28, gap=18, direction=state.direction):
+    ctx = get_current_ui()
+    vw = float(ctx.viewport_size.x)
+    vh = float(ctx.viewport_size.y)
+    eff_sb = round(state.sidebar_width * max(0.9, min(1.30, state.ui_scale)))
+    content_w = max(560.0, vw - eff_sb - 56.0)
+    explorer_w = round(min(290.0, max(210.0, content_w * 0.24)))
+    outline_w = round(min(245.0, max(180.0, content_w * 0.20)))
+    explorer_h = max(540.0, vh - 170.0)
+
+    with (
+        ui.scroll("notes_scroll", width=ui.FILL, height=ui.FILL),
+        ui.column(width=ui.FILL, pad=28, gap=18, direction=state.direction),
+    ):
         # --- Studio Header ---
-        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=14):
+        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=14, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
                 ui.heading(f"{tr(state, 'notes_title')} — {proj['name']}", level=2)
                 ui.muted(tr(state, "notes_subtitle"))
@@ -220,7 +288,7 @@ def draw_notes(state: HibiState) -> None:
         if _import_picker_open:
             imp_res = ui.file_picker(
                 "notes_import_md_dlg",
-                str(Path(proj["repo_path"])),
+                str(Path(repo_path or ".")),
                 title="Import Markdown File",
                 filter=".md",
             )
@@ -239,7 +307,7 @@ def draw_notes(state: HibiState) -> None:
                 _import_picker_open = False
 
         if _export_picker_open and _loaded_note_id:
-            default_md = str(Path(proj["repo_path"]) / f"{_buf_title.strip().lower().replace(' ', '-') or 'note'}.md")
+            default_md = str(Path(repo_path or ".") / f"{_buf_title.strip().lower().replace(' ', '-') or 'note'}.md")
             exp_res = ui.file_picker(
                 "notes_export_md_dlg",
                 default_md,
@@ -255,10 +323,10 @@ def draw_notes(state: HibiState) -> None:
             elif not exp_res.open:
                 _export_picker_open = False
 
-        # --- Spacious Studio Row (No ui.split Divider Line!) ---
-        with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+        # --- Spacious Studio Row ---
+        with ui.row(width=ui.FILL, gap=20, align=ui.Align.START):
             # ================= LEFT: Organized Folder & Tag Explorer =================
-            with ui.card(id="notes_explorer_card", width=300, height=ui.FILL, pad=20, gap=14):
+            with ui.card(id="notes_explorer_card", width=explorer_w, height=explorer_h, pad=18, gap=14):
                 _note_search = rtl_search(
                     "notes_search_in",
                     _note_search,
@@ -342,14 +410,14 @@ def draw_notes(state: HibiState) -> None:
             # ================= RIGHT: Document Tabs, Toolbar, Editor & Live Preview =================
             active_note = notes_by_id.get(_loaded_note_id) if _loaded_note_id else None
             if active_note is None:
-                with ui.card(width=ui.GROW(), height=ui.FILL, pad=28, align=ui.Align.CENTER):
+                with ui.card(width=ui.GROW(), height=explorer_h, pad=28, align=ui.Align.CENTER):
                     ui.empty_state(
                         "No Note Open",
                         description="Create a new Markdown note or choose a template on the left to start writing.",
                         icon=ui.Icon.FILE_TEXT,
                     )
             else:
-                with ui.column(width=ui.GROW(), height=ui.FILL, gap=14):
+                with ui.column(width=ui.GROW(), gap=14):
                     # 1) Open Document Tabs
                     if _loaded_note_id not in _open_tab_ids:
                         _open_tab_ids.append(_loaded_note_id)
@@ -387,47 +455,45 @@ def draw_notes(state: HibiState) -> None:
                             with ui.toolbar_group():
                                 if ui.toolbar_primary(
                                     ui.Icon.CHECK,
-                                    label=f"{tr(state, 'save_note')}{'*' if _dirty else ''}",
+                                    label=f"Save{'*' if _dirty else ''}",
                                     shortcut="Ctrl+S",
                                 ):
                                     _flush_save(state)
                                     state.notify("Note saved to workspace database", ui.Tone.SUCCESS)
 
-                                if ui.toolbar_button(ui.Icon.DOWNLOAD, label="Sync", tooltip="Save to ~/.local/share/hibi/notes/*.md"):
+                                if ui.toolbar_button(ui.Icon.DOWNLOAD, tooltip="Sync to ~/.local/share/hibi/notes/*.md"):
                                     _flush_save(state, sync_disk=True)
 
-                                if ui.toolbar_button(ui.Icon.EXTERNAL_LINK, label="Export", tooltip="Export Note as Markdown (.md)"):
+                                if ui.toolbar_button(ui.Icon.EXTERNAL_LINK, tooltip="Export Note as Markdown (.md)"):
                                     _export_picker_open = True
 
                             ui.toolbar_separator()
                             with ui.toolbar_group():
                                 if ui.toolbar_button(label="H1", tooltip="Heading 1"):
-                                    _append_snippet("# Heading 1\n")
+                                    _append_snippet("# Heading 1\n", block=True, blank_line_before=True)
                                 if ui.toolbar_button(label="H2", tooltip="Heading 2"):
-                                    _append_snippet("## Heading 2\n")
+                                    _append_snippet("## Heading 2\n", block=True, blank_line_before=True)
                                 if ui.toolbar_button(label="B", tooltip="Bold"):
                                     _append_snippet("**bold text**")
                                 if ui.toolbar_button(label="I", tooltip="Italic"):
                                     _append_snippet("*italic text*")
-                                if ui.toolbar_button(label="Code", tooltip="Inline Code"):
-                                    _append_snippet("`code`")
+                                if ui.toolbar_button(label="[[]]", tooltip="Insert Wiki-Link"):
+                                    _append_snippet("[[]]")
 
                             ui.toolbar_separator()
                             with ui.toolbar_group():
                                 if ui.toolbar_button(ui.Icon.CHECK, label="Task", tooltip="Insert Checklist Item"):
-                                    _append_snippet("- [ ] Action item\n")
-                                if ui.toolbar_button(label="List", tooltip="Bullet List"):
-                                    _append_snippet("- List item\n")
-                                if ui.toolbar_button(label="Quote", tooltip="Blockquote"):
-                                    _append_snippet("> Blockquote note\n")
-                                if ui.toolbar_button(ui.Icon.CODE, label="Fence", tooltip="Code Block"):
-                                    _append_snippet("```python\n\n```\n")
+                                    _append_snippet("- [ ] Action item\n", block=True)
                                 if ui.toolbar_button(label="Table", tooltip="Markdown Table"):
-                                    _append_snippet("| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n")
+                                    _append_snippet(
+                                        "| Column A | Column B |\n| --- | --- |\n| Value 1 | Value 2 |\n",
+                                        block=True,
+                                        blank_line_before=True,
+                                    )
 
-                        # 3) Document Header + Progressive-Disclosure Properties Drawer
+                        # 3) Document Header + Progressive-Disclosure Properties
                         note_deleted = False
-                        with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER):
+                        with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER, wrap=True):
                             new_t = rtl_input("note_meta_title", _buf_title, placeholder="Note title", width=ui.GROW())
                             if new_t != _buf_title:
                                 _buf_title = new_t
@@ -467,7 +533,7 @@ def draw_notes(state: HibiState) -> None:
 
                         if not note_deleted and _show_note_props:
                             with ui.card(id="note_meta_card", width=ui.FILL, pad=18, gap=12):
-                                with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER):
+                                with ui.row(width=ui.FILL, gap=12, align=ui.Align.CENTER, wrap=True):
                                     ui.muted("Folder:")
                                     new_f = rtl_input("note_meta_folder", _buf_folder, placeholder="Folder", width=170)
                                     if new_f != _buf_folder:
@@ -517,7 +583,7 @@ def draw_notes(state: HibiState) -> None:
                         if not note_deleted:
                             note_chk = compute_markdown_checklist(_buf_content)
                             if note_chk is not None:
-                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
+                                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10, wrap=True):
                                     ui.muted(f"Checklist ({note_chk[0]}/{note_chk[1]}):")
                                     ui.progress(
                                         note_chk[2] / 100.0,
@@ -541,7 +607,7 @@ def draw_notes(state: HibiState) -> None:
 
                             # Backlinks use the saved document; flush edits before navigation.
                             from .workspace import draw_note_links
-                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8, wrap=True):
                                 with ui.column(width=ui.GROW()):
                                     draw_note_links(state, _loaded_note_id)
                                 if ui.button("Knowledge Map", icon=ui.Icon.NOTEBOOK_PEN, size=ui.ControlSize.SM, variant=ui.ButtonVariant.GHOST):
@@ -550,28 +616,36 @@ def draw_notes(state: HibiState) -> None:
                                     state.workspace_tab = 2
                                     state.current_view = "workspace"
 
-                            # 4) Editor / Split / Reader Body (Clean Open Gap — No ui.split Divider Line!)
-                            vh = float(get_current_ui().viewport_size.y)
-                            ed_h = max(310.0, vh - (455.0 if _show_note_props else 375.0))
+                            # 4) Editor / Split / Reader Body
+                            extra_bars = 80.0 if _show_note_props else 0.0
+                            ed_h = max(280.0, vh - 375.0 - extra_bars)
                             if state.notes_mode == 0:
                                 _draw_markdown_input(_loaded_note_id, width=ui.FILL, height=ed_h)
                             elif state.notes_mode == 1:
-                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=20, align=ui.Align.STRETCH):
+                                with ui.row(width=ui.FILL, height=ed_h, gap=20, align=ui.Align.STRETCH):
                                     _draw_markdown_input(_loaded_note_id, width=ui.GROW(), height=ed_h)
-                                    _draw_markdown_preview(_loaded_note_id, width=ui.GROW(), height=ed_h)
+                                    _draw_markdown_preview(state, _loaded_note_id, notes, pid, width=ui.GROW(), height=ed_h)
                             else:
-                                with ui.row(width=ui.FILL, height=ui.GROW(), gap=20, align=ui.Align.STRETCH):
-                                    _draw_markdown_preview(_loaded_note_id, width=ui.GROW(), height=ed_h)
+                                with ui.row(width=ui.FILL, height=ed_h, gap=20, align=ui.Align.STRETCH):
+                                    _draw_markdown_preview(state, _loaded_note_id, notes, pid, width=ui.GROW(), height=ed_h)
                                     headings = _extract_headings(_buf_content)
                                     if _show_outline and headings:
-                                        with ui.card(width=245, height=ed_h, pad=18, gap=10):
+                                        with ui.card(width=outline_w, height=ed_h, pad=16, gap=10):
                                             ui.heading("Outline", level=4)
                                             ui.separator()
                                             with ui.scroll("note_outline_sc", width=ui.FILL, height=ui.FILL):
-                                                with ui.column(width=ui.FILL, gap=8):
-                                                    for lvl, h_txt in headings:
-                                                        with ui.row(width=ui.FILL, pad_y=2, pad_left=float((lvl - 1) * 10)):
-                                                            ui.muted(f"{'• ' if lvl > 1 else ''}{h_txt}")
+                                                with ui.column(width=ui.FILL, gap=6):
+                                                    for lvl, h_txt, h_ln in headings:
+                                                        with ui.row(width=ui.FILL, pad_left=float((lvl - 1) * 10)):
+                                                            with ui.id_scope(f"out_jmp_{h_ln}"):
+                                                                if ui.button(
+                                                                    f"{'• ' if lvl > 1 else ''}{h_txt[:26]}",
+                                                                    size=ui.ControlSize.SM,
+                                                                    variant=ui.ButtonVariant.GHOST,
+                                                                    tooltip=f"Jump to line {h_ln} in Split Editor",
+                                                                ):
+                                                                    state.notes_mode = 1
+                                                                    _pending_goto = (h_ln, 1)
 
                             if _auto_save and _dirty:
                                 _flush_save(state)
@@ -589,15 +663,19 @@ def draw_notes(state: HibiState) -> None:
                                 if linked_path:
                                     ui.status_bar_text(f"📄 {Path(linked_path).name}")
                                 ui.status_bar_spacer()
+                                if _use_code_editor and state.notes_mode != 2 and not has_rtl_chars(_buf_content):
+                                    ui.status_bar_text(f"Ln {_ed_line}, Col {_ed_col}")
                                 ui.status_bar_text(f"{words} words · {lines_cnt} lines · ~{read_mins} min read")
 
 
 def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: float = 420.0) -> None:
-    global _buf_content, _dirty
+    global _buf_content, _dirty, _ed_cursor_byte, _ed_line, _ed_col
+    global _pending_goto, _pending_select_byte
     # Automatically use shaped rtl_textarea whenever Persian/Arabic text is present so letters always join
     if _use_code_editor and not has_rtl_chars(_buf_content):
+        ce_id = f"note_ce_{note_id}"
         ed_res = ui.code_editor(
-            f"note_ce_{note_id}",
+            ce_id,
             _buf_content,
             lang="markdown",
             width=width,
@@ -606,6 +684,18 @@ def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: flo
         if ed_res.changed and ed_res.text != _buf_content:
             _buf_content = ed_res.text
             _dirty = True
+        _ed_cursor_byte = int(ed_res.cursor)
+        _ed_line = max(1, int(ed_res.line))
+        _ed_col = max(1, int(ed_res.column))
+
+        if _pending_goto is not None:
+            ln, col = _pending_goto
+            ui.code_editor_goto(ce_id, max(1, ln), max(1, col))
+            _pending_goto = None
+        if _pending_select_byte is not None:
+            pos = max(0, min(len(_buf_content.encode("utf-8")), _pending_select_byte))
+            ui.code_editor_select(ce_id, pos, pos)
+            _pending_select_byte = None
     else:
         new_txt = rtl_textarea(
             f"note_ta_{note_id}",
@@ -620,16 +710,83 @@ def _draw_markdown_input(note_id: str, width: ui.SizeLike = ui.FILL, height: flo
             _dirty = True
 
 
-def _draw_markdown_preview(note_id: str, width: ui.SizeLike = ui.FILL, height: float = 420.0) -> None:
-    global _buf_content, _dirty
+def _draw_markdown_preview(
+    state: HibiState,
+    note_id: str,
+    notes: list[dict],
+    pid: str,
+    width: ui.SizeLike = ui.FILL,
+    height: float = 420.0,
+) -> None:
+    global _buf_content, _dirty, _pending_goto
     with ui.card(width=width, height=height, pad=22):
         with ui.scroll(f"note_md_prev_sc_{note_id}", width=ui.FILL, height=ui.FILL):
             if not _buf_content.strip():
                 ui.muted("Empty note — type Markdown on the left to see live rendered formatting.")
             else:
-                md_res = ui.markdown(f"note_md_render_{note_id}", _buf_content, width=ui.FILL)
+                md_res = render_markdown(
+                    f"note_md_render_{note_id}",
+                    _buf_content,
+                    width=ui.FILL,
+                    direction=state.direction,
+                )
                 if md_res.task_toggled:
-                    _buf_content = ui.markdown_apply_task(_buf_content, md_res)
+                    _buf_content = markdown_apply_task(_buf_content, md_res)
                     _dirty = True
                 if md_res.link:
-                    ui.open_url(md_res.link)
+                    lnk = md_res.link.strip()
+                    if lnk.startswith("#"):
+                        h_map = extract_heading_lines(_buf_content)
+                        slug = slugify_heading(lnk[1:])
+                        hit_line = h_map.get(lnk[1:].lower()) or h_map.get(slug)
+                        if hit_line:
+                            if state.notes_mode == 2:
+                                state.notes_mode = 1
+                            _pending_goto = (hit_line, 1)
+                    elif lnk.startswith("task:"):
+                        tid = lnk[5:].strip()
+                        if tid:
+                            if _dirty and _loaded_note_id:
+                                _flush_save(state)
+                            state.selected_task_id = tid
+                            state.current_view = "tasks"
+                    elif md_res.is_wikilink or lnk.startswith("wikilink:"):
+                        matched, anchor = resolve_wikilink_note(lnk, notes)
+                        if matched is not None:
+                            if _dirty and _loaded_note_id:
+                                _flush_save(state)
+                            goto_ln = 0
+                            if anchor:
+                                h_map = extract_heading_lines(str(matched.get("content") or ""))
+                                goto_ln = h_map.get(anchor.lower()) or h_map.get(slugify_heading(anchor)) or 0
+                            _load_note_into_buffer(matched, goto_line=goto_ln)
+                        else:
+                            raw_t = lnk.removeprefix("wikilink:").split("#", 1)[0].strip()
+                            if raw_t:
+                                if _dirty and _loaded_note_id:
+                                    _flush_save(state)
+                                new_nid = state.db.add_note(
+                                    pid,
+                                    title=raw_t,
+                                    folder=_buf_folder or "General",
+                                    content=f"# {raw_t}\n\n",
+                                    tags=[],
+                                )
+                                created = state.db.get_note(new_nid)
+                                if created:
+                                    _load_note_into_buffer(created)
+                                    state.notify(f"Created linked note '{raw_t}'", ui.Tone.SUCCESS)
+                    elif not lnk.startswith(("http://", "https://", "mailto:")):
+                        matched, anchor = resolve_wikilink_note(lnk, notes)
+                        if matched is not None:
+                            if _dirty and _loaded_note_id:
+                                _flush_save(state)
+                            goto_ln = 0
+                            if anchor:
+                                h_map = extract_heading_lines(str(matched.get("content") or ""))
+                                goto_ln = h_map.get(anchor.lower()) or h_map.get(slugify_heading(anchor)) or 0
+                            _load_note_into_buffer(matched, goto_line=goto_ln)
+                        else:
+                            ui.open_url(lnk)
+                    else:
+                        ui.open_url(lnk)

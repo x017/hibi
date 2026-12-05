@@ -16,7 +16,7 @@ from .customization import (
     slugify_theme_id,
 )
 from .db import Database, PERSONAL_PROJECT_ID
-from .git_info import GitStats, inspect_repo
+from .git_info import GitAsyncJob, GitStats, inspect_repo, start_git_async_job
 from .i18n import tr
 from .pomodoro import PomodoroEngine
 
@@ -109,6 +109,12 @@ class HibiState:
     # Command palette & cross-view triggers
     cmd_palette_open: bool = False
     trigger_save_note: bool = False
+    trigger_save_git_editor: bool = False
+
+    # Non-blocking Git network/refresh state (Fetch / Pull / Push)
+    git_job: Optional[GitAsyncJob] = None
+    git_last_sync: Optional[tuple[str, bool, float, str]] = None
+    git_console_events: list[tuple[str, bool, str]] = field(default_factory=list)
 
     pending_toast: Optional[tuple[str, ui.Tone]] = None
 
@@ -289,6 +295,28 @@ class HibiState:
             self.ui_motion = clamped
             self.db.set_setting("ui_motion", str(clamped))
 
+    @property
+    def ui_scale(self) -> float:
+        return self.font_scale
+
+    @ui_scale.setter
+    def ui_scale(self, value: float) -> None:
+        self.set_ui_scale(value, toast=False)
+
+    def set_ui_scale(self, value: float, *, toast: bool = False) -> float:
+        clamped = round(max(0.8, min(1.6, float(value))), 2)
+        if abs(clamped - self.font_scale) > 0.001:
+            self.font_scale = clamped
+            self.db.set_setting("font_scale", str(clamped))
+        if toast:
+            pct = int(round(self.font_scale * 100))
+            self.notify(f"UI Scale: {pct}% ({self.font_scale:.2f}x)", ui.Tone.ACCENT)
+        return self.font_scale
+
+    def step_ui_scale(self, delta: Optional[float], *, toast: bool = True) -> float:
+        target = 1.0 if delta is None else (self.font_scale + float(delta))
+        return self.set_ui_scale(target, toast=toast)
+
     def set_sidebar_width(self, px: int) -> None:
         clamped = max(200, min(310, int(px)))
         if clamped != self.sidebar_width:
@@ -354,6 +382,63 @@ class HibiState:
             self.git_stats = inspect_repo(proj["repo_path"])
         else:
             self.git_stats = GitStats()
+
+    def start_git_op(
+        self,
+        kind: str,
+        *,
+        rebase: bool = False,
+        upstream_branch: str = "",
+    ) -> bool:
+        """Start a non-blocking Git network/refresh operation so the UI never freezes."""
+        if self.git_job is not None and not self.git_job.is_done():
+            return False
+        proj = self.active_project
+        if not proj or not proj["repo_path"]:
+            return False
+        self.git_last_sync = None
+        self.git_job = start_git_async_job(
+            kind,
+            proj["id"],
+            proj["repo_path"],
+            rebase=rebase,
+            upstream_branch=upstream_branch,
+        )
+        return True
+
+    def cancel_git_op(self) -> None:
+        if self.git_job is not None:
+            self.git_job.cancel()
+
+    def poll_git_job(self) -> bool:
+        """Poll active background Git job on the UI thread; returns True while animating."""
+        now = time.monotonic()
+        if self.git_job is not None:
+            snap = self.git_job.snapshot()
+            if not snap["done"]:
+                return True
+            self.git_job = None
+            if not snap["cancelled"] and snap["fresh_stats"] is not None and self.active_project_id == snap["project_id"]:
+                self.git_stats = snap["fresh_stats"]
+            if snap["command_display"]:
+                body = snap["log_output"] or snap["message"]
+                self.git_console_events.append((snap["command_display"], bool(snap["ok"]), body))
+                if len(self.git_console_events) > 24:
+                    self.git_console_events = self.git_console_events[-24:]
+            if snap["cancelled"]:
+                self.notify(snap["message"], ui.Tone.INFO)
+            else:
+                self.git_last_sync = (snap["kind"], bool(snap["ok"]), now, snap["message"])
+                self.notify(snap["message"], ui.Tone.SUCCESS if snap["ok"] else ui.Tone.DANGER)
+                return True
+            return False
+
+        if self.git_last_sync is not None:
+            _, _, finished_at, _ = self.git_last_sync
+            if now - finished_at < 2.2:
+                return True
+            self.git_last_sync = None
+        return False
 
     def open_personal_workspace(self) -> None:
         """Open the reserved Personal workspace (seeding it if needed)."""

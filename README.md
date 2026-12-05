@@ -74,18 +74,20 @@ Inspired by [Pomodorus](https://github.com/yazdanctx/pomodorus): while a focus s
 
 ### Git Workbench
 
-Direct working-tree operations for attached repositories without leaving the project workspace:
+LazyGit-style working-tree, history, and conflict management for attached repositories:
 
-- Stage, unstage, or discard individual files, inspect side-by-side or inline diffs, manage branches and stashes, and view file blame.
-- Link commits to tasks from the Commit Composer (appends `[task:<id>]` to the commit subject so commits appear on the linked task).
-- Fetch, pull, and push using your system `git` configuration (`GIT_TERMINAL_PROMPT=0` so background calls never hang on credential prompts).
+- **Hunk & line-level staging**: step through diff hunks (`n` / `b`), stage or unstage individual hunks (`s` / `u`), or select specific `-` / `+` lines inside a hunk to stage, unstage, or discard.
+- **Inline Diff Code Editor**: switch between `Diff`, `Diff + Edit` (live diff above a syntax-highlighted editor), and `Editor` (`e` jumps directly to the active hunk line; `Ctrl+S` saves; **Save & Stage** writes and stages in one step).
+- **Merge Conflict Resolver**: detects active `merge`, `rebase`, `cherry-pick`, `revert`, and `bisect` sequencer states with top **Continue / Skip / Abort** controls. Conflicted files open side-by-side `Ours vs Theirs` conflict region diffs above a live merged code buffer with per-region **Accept Ours**, **Accept Theirs**, and **Accept Both** actions.
+- **Interactive commit & branch tools**: non-interactive commit **Reword**, **Squash**, **Fixup**, **Drop**, **Cherry-pick**, **Revert**, and **Soft / Mixed / Hard Reset**; branch checkout, merge, rebase-onto, fast-forward, rename, and `--force-with-lease` push; **Reflog** recovery timeline, linked **Worktrees**, and **Remotes** management.
+- **Task linking**: link commits to tasks from the Commit Composer (`[task:<id>]`).
 
 ![Git Workbench](docs/screenshots/git-workbench.png)
 
 ### Notes Studio & Knowledge Graph
 
-- Folder-organized Markdown notes with Editor, Split, and Reader modes plus `.md` import/export.
-- `[[Wiki Links]]` (`[[Note Title]]`, `[[Note Title#Heading]]`, `[[Note Title|Alias]]`) outside code blocks automatically build forward links, backlinks, and an interactive **Knowledge Graph** (`Node Canvas`, `Flow Graph`, and `Link Flow & Map`).
+- Folder-organized Markdown notes with Editor, Split, and Reader modes, syntax-highlighted code editing, GFM tables, callout blocks (`> [!NOTE]`, `> [!WARNING]`), YAML frontmatter badges, and `.md` import/export.
+- `[[Wiki Links]]` (`[[Note Title]]`, `[[Note Title#Heading]]`, `[[Note Title|Alias]]`) render as interactive links in preview and automatically build forward links, backlinks, and an interactive **Knowledge Graph** (`Node Canvas`, `Flow Graph`, and `Link Flow & Map`).
 - Recursive Obsidian / Markdown folder import copies `.md` files into SQLite once while preserving folder paths; external vault files are never modified.
 - Note checklists (`- [ ]`) can be promoted into tracked project tasks idempotently, and completing the task checks off the corresponding line in the note.
 
@@ -94,7 +96,7 @@ Direct working-tree operations for attached repositories without leaving the pro
 ### Typography, Themes & Persian RTL
 
 - **Themes**: Nexa Dark, Nexa Light, OS Auto, 8 built-in developer presets (Tokyo Night, Catppuccin Mocha, Nord Frost, Rosé Pine, Gruvbox Dark, Dracula, Solarized Light, Paper & Ink), and a full token-level Theme Creator with hex import/export.
-- **Fonts**: independent selectors for **UI Font**, **Persian / RTL Font** (auto-detected via SFNT `OS/2` Arabic Unicode range bits), and **Code / Monospace Font**, plus `.ttf` / `.otf` file loading and `0.85x`–`1.50x` UI font scaling. Bundled `NotoSansJP` covers Japanese kana/kanji out of the box.
+- **Fonts & UI Scale**: independent selectors for **UI Font**, **Persian / RTL Font** (auto-detected via SFNT `OS/2` Arabic Unicode range bits), and **Code / Monospace Font**, `.ttf` / `.otf` file loading, and `0.80x`–`1.60x` proportional UI & font scaling (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`). Bundled `NotoSansJP` covers Japanese kana/kanji out of the box.
 - **Bilingual LTR / RTL**: full English (LTR) and Persian / فارسی (RTL) layout switching, connected Arabic/Persian shaping in text inputs, and Persian numerals in timers.
 
 ![Settings & Theme Customization](docs/screenshots/customization.png)
@@ -157,7 +159,9 @@ hibi tray                               # Run system tray icon (Ctrl+Alt+H hotke
 | `Ctrl+5` | Settings |
 | `Ctrl+6` or `Ctrl+P` | Pomodoro & Blackhole Timer |
 | `Ctrl+7` | Daily Workspace & Knowledge Graph |
-| `Ctrl+S` / `Cmd+S` | Save current Markdown note |
+| `Ctrl+S` / `Cmd+S` | Save current Markdown note or active Git editor buffer |
+| `Ctrl+=` / `Ctrl++`, `Ctrl+-`, `Ctrl+0` | Zoom UI scale in (`+5%`), out (`-5%`), or reset (`1.00x`) |
+| `j` / `k`, `Space`, `n` / `b`, `s` / `u`, `e`, `?` | LazyGit navigation, stage/unstage, hunk step, hunk stage/unstage, inline edit, and keymap inside Git Workbench |
 | `F11` | Toggle fullscreen |
 
 ## Data Storage & Backups

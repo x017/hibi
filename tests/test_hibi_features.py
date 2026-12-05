@@ -1032,5 +1032,737 @@ class PomodoroHeadlessUITests(unittest.TestCase):
                 db.conn.close()
 
 
+class LazyGitFullRouteTests(unittest.TestCase):
+    def _init_repo(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(path), "config", "user.name", "Hibi Dev"], check=True)
+        subprocess.run(["git", "-C", str(path), "config", "user.email", "dev@hibi.local"], check=True)
+
+    def test_hunk_and_line_staging_and_inline_editor(self) -> None:
+        from hibi.git_info import (
+            compute_diff_hunks,
+            git_discard_hunk,
+            git_stage_hunk,
+            git_unstage_hunk,
+            git_write_worktree_file,
+        )
+        import hibi.views.git_view as gv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "hunk_repo"
+            self._init_repo(repo)
+            rp = str(repo)
+
+            orig_lines = [f"line_{i:02d} = {i}\n" for i in range(16)]
+            calc = repo / "calc.py"
+            calc.write_text("".join(orig_lines), encoding="utf-8")
+            git_stage_file(rp, "calc.py")
+            git_commit(rp, "feat: initial calc")
+
+            # Introduce 2 independent hunks (line 1 and lines 12-13)
+            mod_lines = list(orig_lines)
+            mod_lines[1] = "line_01 = 101\n"
+            mod_lines[12] = "line_12 = 120\nextra_12b = 121\n"
+            calc.write_text("".join(mod_lines), encoding="utf-8")
+
+            old_t, new_t, _ = git_file_diff_pair(rp, "calc.py", staged=False)
+            hunks = compute_diff_hunks(old_t, new_t)
+            self.assertEqual(len(hunks), 2)
+
+            # Stage ONLY Hunk 0 -> file becomes MM (both staged and unstaged changes)
+            ok, _ = git_stage_hunk(rp, "calc.py", 0)
+            self.assertTrue(ok)
+            gs = inspect_repo(rp)
+            st_file = next(f for f in gs.status_files if f.path == "calc.py")
+            self.assertTrue(st_file.staged)
+            self.assertTrue(st_file.has_unstaged)
+
+            _, staged_new, _ = git_file_diff_pair(rp, "calc.py", staged=True)
+            self.assertIn("line_01 = 101", staged_new)
+            self.assertNotIn("line_12 = 120", staged_new)
+
+            # Partial line staging on remaining worktree hunk (keep old line_12 removal unstaged, stage ONLY extra_12b!)
+            wt_old, wt_new, _ = git_file_diff_pair(rp, "calc.py", staged=False)
+            rem_hunks = compute_diff_hunks(wt_old, wt_new)
+            self.assertEqual(len(rem_hunks), 1)
+            # Hunk has 1 removed line (idx 0) and 2 added lines (idx 1, idx 2) -> stage idx {0, 1} only
+            ok, _ = git_stage_hunk(rp, "calc.py", 0, line_indices={0, 1})
+            self.assertTrue(ok)
+            _, staged_after_line, _ = git_file_diff_pair(rp, "calc.py", staged=True)
+            self.assertIn("line_12 = 120", staged_after_line)
+            self.assertNotIn("extra_12b = 121", staged_after_line)
+
+            # Discard remaining unstaged line (extra_12b)
+            ok, _ = git_discard_hunk(rp, "calc.py", 0)
+            self.assertTrue(ok)
+            self.assertNotIn("extra_12b", calc.read_text(encoding="utf-8"))
+
+            # Unstage first hunk from index
+            ok, _ = git_unstage_hunk(rp, "calc.py", 0)
+            self.assertTrue(ok)
+            _, staged_after_unstage, _ = git_file_diff_pair(rp, "calc.py", staged=True)
+            self.assertNotIn("line_01 = 101", staged_after_unstage)
+            self.assertIn("line_12 = 120", staged_after_unstage)
+
+            # Untracked file partial-line stage & full unstage back to untracked
+            untracked = repo / "fresh.py"
+            untracked.write_text("a = 1\nb = 2\n", encoding="utf-8")
+            ok, _ = git_stage_hunk(rp, "fresh.py", 0, line_indices={0})
+            self.assertTrue(ok)
+            _, fresh_idx, _ = git_file_diff_pair(rp, "fresh.py", staged=True)
+            self.assertEqual(fresh_idx, "a = 1\n")
+            ok, _ = git_unstage_hunk(rp, "fresh.py", 0)
+            self.assertTrue(ok)
+            gs2 = inspect_repo(rp)
+            fresh_st = next(f for f in gs2.status_files if f.path == "fresh.py")
+            self.assertTrue(fresh_st.untracked)
+
+            # Headless UI render of Inline Diff Editor (Split Diff+Edit & Full Editor) + Ctrl+S save trigger
+            db = Database(Path(tmp) / "hunk_ui.db")
+            pid = db.add_project("hunk-ui", rp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "git"
+            state.git_tab = 0
+            gv._lazy_subpane = 0
+            gv._open_inline_editor_at(rp, "calc.py", line_1based=2, split_diff=True)
+            gv._line_stage_open = True
+            gv._editor_buf = gv._editor_buf + "\n# saved from inline diff editor\n"
+            state.trigger_save_git_editor = True
+
+            app = ui.App("Inline Diff Editor Test", width=1400, height=880, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                gv._editor_mode = 2
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                gv._editor_mode = 0
+                gv._line_stage_open = False
+                app.close()
+                db.conn.close()
+
+            self.assertIn("# saved from inline diff editor", calc.read_text(encoding="utf-8"))
+            ok, _ = git_write_worktree_file(rp, "../escape.py", "nope")
+            self.assertFalse(ok)
+
+    def test_merge_conflict_resolver_and_sequencer(self) -> None:
+        from unittest.mock import patch
+        import hibi.git_info as git_info_mod
+        from hibi.git_info import (
+            git_conflict_stages,
+            git_merge_branch,
+            git_rebase_onto,
+            git_sequencer_action,
+            git_write_worktree_file,
+            parse_conflict_blocks,
+            resolve_conflict_block,
+        )
+        import hibi.views.git_view as gv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "conflict_repo"
+            self._init_repo(repo)
+            rp = str(repo)
+
+            cfg = repo / "app_cfg.py"
+            cfg.write_text(
+                "HOST = '127.0.0.1'\n"
+                " keep_1 = True\n"
+                " keep_2 = True\n"
+                " keep_3 = True\n"
+                " keep_4 = True\n"
+                " keep_5 = True\n"
+                "PORT = 8000\n",
+                encoding="utf-8",
+            )
+            git_stage_file(rp, "app_cfg.py")
+            git_commit(rp, "chore: base config")
+
+            git_create_branch(rp, "feature/ports", checkout=True)
+            cfg.write_text(
+                "HOST = '0.0.0.0'\n"
+                " keep_1 = True\n"
+                " keep_2 = True\n"
+                " keep_3 = True\n"
+                " keep_4 = True\n"
+                " keep_5 = True\n"
+                "PORT = 9090\n",
+                encoding="utf-8",
+            )
+            git_stage_file(rp, "app_cfg.py")
+            git_commit(rp, "feat: bind all interfaces on 9090")
+
+            git_checkout_branch(rp, "main")
+            cfg.write_text(
+                "HOST = 'localhost'\n"
+                " keep_1 = True\n"
+                " keep_2 = True\n"
+                " keep_3 = True\n"
+                " keep_4 = True\n"
+                " keep_5 = True\n"
+                "PORT = 8080\n",
+                encoding="utf-8",
+            )
+            git_stage_file(rp, "app_cfg.py")
+            git_commit(rp, "feat: use localhost:8080")
+
+            # Trigger real 2-block merge conflict
+            ok, _ = git_merge_branch(rp, "feature/ports")
+            self.assertFalse(ok)
+
+            gs = inspect_repo(rp)
+            self.assertTrue(gs.sequencer.active)
+            self.assertEqual(gs.sequencer.operation, "merge")
+            cf = next(f for f in gs.status_files if f.path == "app_cfg.py")
+            self.assertTrue(cf.conflicted)
+            self.assertFalse(cf.staged)
+            self.assertFalse(cf.has_unstaged)
+
+            base_t, ours_t, theirs_t, wt_t = git_conflict_stages(rp, "app_cfg.py")
+            self.assertIn("8000", base_t)
+            self.assertIn("8080", ours_t)
+            self.assertIn("9090", theirs_t)
+            blocks = parse_conflict_blocks(wt_t)
+            self.assertEqual(len(blocks), 2)
+
+            # Render Conflict Resolver in all 3 view modes and verify zero subprocesses on cached frame
+            db = Database(Path(tmp) / "conflict_ui.db")
+            pid = db.add_project("conflict-ui", rp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "git"
+            state.git_tab = 0
+            gv._diff_kind = "conflict"
+            gv._diff_path = "app_cfg.py"
+
+            app = ui.App("Conflict Studio Render", width=1400, height=880, headless=True)
+            try:
+                for mode in (0, 1, 2):
+                    gv._conflict_view_mode = mode
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+
+                # Cached steady-state frame spawns zero git subprocesses
+                gv._conflict_view_mode = 0
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=1)
+                with patch.object(git_info_mod, "_run_git", side_effect=AssertionError("Should hit conflict cache")):
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=1)
+            finally:
+                gv._conflict_view_mode = 0
+                app.close()
+                db.conn.close()
+
+            # Resolve conflict block 0 -> theirs ('0.0.0.0') and block 1 -> ours ('8080'), stage, and continue merge!
+            step1 = resolve_conflict_block(wt_t, 0, "theirs")
+            self.assertEqual(len(parse_conflict_blocks(step1)), 1)
+            resolved = resolve_conflict_block(step1, 0, "ours")
+            self.assertEqual(parse_conflict_blocks(resolved), [])
+            self.assertIn("0.0.0.0", resolved)
+            self.assertIn("8080", resolved)
+
+            ok, _ = git_write_worktree_file(rp, "app_cfg.py", resolved, stage=True)
+            self.assertTrue(ok)
+            ok, _ = git_sequencer_action(rp, "continue")
+            self.assertTrue(ok)
+
+            gs_done = inspect_repo(rp)
+            self.assertFalse(gs_done.sequencer.active)
+            self.assertEqual(gs_done.status_files, [])
+
+            # Also verify conflicting rebase detection + abort
+            git_checkout_branch(rp, "feature/ports")
+            cfg.write_text("HOST = 'conflict-again'\n", encoding="utf-8")
+            git_stage_file(rp, "app_cfg.py")
+            git_commit(rp, "feat: conflicting change on branch")
+            ok_rb, _ = git_rebase_onto(rp, "main")
+            self.assertFalse(ok_rb)
+            self.assertEqual(inspect_repo(rp).sequencer.operation, "rebase")
+            ok_ab, _ = git_sequencer_action(rp, "abort")
+            self.assertTrue(ok_ab)
+            self.assertFalse(inspect_repo(rp).sequencer.active)
+
+    def test_noninteractive_rebase_reflog_worktrees_and_remotes(self) -> None:
+        from hibi.git_info import (
+            git_remote_add,
+            git_remote_remove,
+            git_remote_set_url,
+            git_reset_to_commit,
+            git_reword_commit,
+            git_rewrite_commit,
+            git_worktree_add,
+            git_worktree_remove,
+        )
+        import hibi.views.git_view as gv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "history_repo"
+            self._init_repo(repo)
+            rp = str(repo)
+
+            f = repo / "notes.txt"
+            for idx, msg in enumerate(["feat: one", "feat: two", "feat: three", "feat: four"], start=1):
+                f.write_text(f"step {idx}\n", encoding="utf-8")
+                git_stage_file(rp, "notes.txt")
+                git_commit(rp, msg)
+
+            gs = inspect_repo(rp)
+            self.assertEqual(len(gs.recent_commits), 4)
+            head_sha = gs.recent_commits[0].full_sha
+            second_oldest_sha = gs.recent_commits[2].full_sha  # "feat: two"
+
+            # Reword HEAD and reword older ancestor commit non-interactively
+            ok, _ = git_reword_commit(rp, head_sha, "feat: four (reworded)")
+            self.assertTrue(ok)
+            ok, _ = git_reword_commit(rp, second_oldest_sha, "feat: two (reworded)", "Extended body")
+            self.assertTrue(ok)
+
+            gs2 = inspect_repo(rp)
+            subjects = [c.subject for c in gs2.recent_commits]
+            self.assertEqual(subjects[0], "feat: four (reworded)")
+            self.assertIn("feat: two (reworded)", subjects)
+
+            # Fixup HEAD into its parent ("feat: three")
+            ok, _ = git_rewrite_commit(rp, gs2.recent_commits[0].full_sha, "fixup")
+            self.assertTrue(ok)
+            gs3 = inspect_repo(rp)
+            self.assertEqual(len(gs3.recent_commits), 3)
+            self.assertEqual(f.read_text(encoding="utf-8"), "step 4\n")
+
+            # Squash new HEAD into its parent ("feat: two (reworded)")
+            ok, _ = git_rewrite_commit(rp, gs3.recent_commits[0].full_sha, "squash")
+            self.assertTrue(ok)
+            gs4 = inspect_repo(rp)
+            self.assertEqual(len(gs4.recent_commits), 2)
+
+            # Drop top commit, then recover previous state from Reflog!
+            pre_drop_sha = gs4.recent_commits[0].full_sha
+            ok, _ = git_rewrite_commit(rp, pre_drop_sha, "drop")
+            self.assertTrue(ok)
+            gs5 = inspect_repo(rp)
+            self.assertEqual(len(gs5.recent_commits), 1)
+            self.assertTrue(any(r.full_sha == pre_drop_sha for r in gs5.reflog))
+
+            ok, _ = git_reset_to_commit(rp, pre_drop_sha, mode="hard")
+            self.assertTrue(ok)
+            self.assertEqual(len(inspect_repo(rp).recent_commits), 2)
+
+            # Remotes & Linked Worktrees
+            ok, _ = git_remote_add(rp, "origin", "https://github.com/x017/hibi.git")
+            self.assertTrue(ok)
+            ok, _ = git_remote_set_url(rp, "origin", "https://github.com/x017/hibi-mirror.git")
+            self.assertTrue(ok)
+            self.assertEqual(inspect_repo(rp).remotes[0].fetch_url, "https://github.com/x017/hibi-mirror.git")
+
+            wt_dir = Path(tmp) / "linked_wt"
+            ok, _ = git_worktree_add(rp, str(wt_dir), "wt-feature", new_branch=True)
+            self.assertTrue(ok)
+            gs_wt = inspect_repo(rp)
+            self.assertEqual(len(gs_wt.worktrees), 2)
+
+            # Headless render Tab 3 (Reflog, Worktrees, Remotes)
+            db = Database(Path(tmp) / "hist_ui.db")
+            pid = db.add_project("hist-ui", rp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "git"
+            state.git_tab = 3
+            app = ui.App("Reflog & Worktrees Render", width=1400, height=880, headless=True)
+            try:
+                for sub in (0, 1, 2):
+                    gv._recovery_subpane = sub
+                    app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                gv._recovery_subpane = 0
+                app.close()
+                db.conn.close()
+
+            ok, _ = git_worktree_remove(rp, str(wt_dir), force=True)
+            self.assertTrue(ok)
+            ok, _ = git_remote_remove(rp, "origin")
+            self.assertTrue(ok)
+
+    def test_async_git_pull_push_animation_and_cancel(self) -> None:
+        import time
+        from hibi.git_info import GitAsyncJob, git_remote_add
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp) / "origin.git"
+            bare.mkdir()
+            subprocess.run(["git", "-C", str(bare), "init", "--bare", "-b", "main"], check=True, capture_output=True)
+
+            repo_a = Path(tmp) / "repo_a"
+            self._init_repo(repo_a)
+            git_remote_add(str(repo_a), "origin", str(bare))
+            (repo_a / "app.py").write_text("v = 1\n", encoding="utf-8")
+            git_stage_file(str(repo_a), "app.py")
+            git_commit(str(repo_a), "feat: v1")
+
+            db = Database(Path(tmp) / "async_git.db")
+            pid = db.add_project("async-git", str(repo_a))
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "git"
+
+            # Verify animated transfer banner & sidebar pill render cleanly while job is in-flight
+            fake_job = GitAsyncJob(
+                kind="push",
+                project_id=pid,
+                repo_path=str(repo_a),
+                title="Pushing to remote",
+                stage_text="Writing objects: 64% (9/14)",
+                progress=0.64,
+            )
+            state.git_job = fake_job
+            app = ui.App("Async Transfer Animation", width=1400, height=880, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                fake_job.cancel()
+                self.assertTrue(fake_job.cancelled)
+            finally:
+                state.git_job = None
+                app.close()
+
+            # Real non-blocking push_upstream -> completes in background and updates state.git_stats
+            t0 = time.perf_counter()
+            started = state.start_git_op("push_upstream", upstream_branch="main")
+            elapsed_start_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertTrue(started)
+            self.assertLess(elapsed_start_ms, 50.0)
+            self.assertFalse(state.start_git_op("pull"))  # Concurrent network op blocked while busy
+
+            deadline = time.monotonic() + 10.0
+            while state.git_job is not None and time.monotonic() < deadline:
+                state.poll_git_job()
+                time.sleep(0.02)
+            self.assertIsNone(state.git_job)
+            self.assertIsNotNone(state.git_last_sync)
+            assert state.git_last_sync is not None
+            self.assertTrue(state.git_last_sync[1])
+
+            # Commit from clone B into bare origin, then non-blocking pull into repo_a!
+            repo_b = Path(tmp) / "repo_b"
+            subprocess.run(["git", "clone", str(bare), str(repo_b)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_b), "config", "user.name", "Bob"], check=True)
+            subprocess.run(["git", "-C", str(repo_b), "config", "user.email", "bob@hibi.local"], check=True)
+            (repo_b / "app.py").write_text("v = 2\n", encoding="utf-8")
+            git_stage_file(str(repo_b), "app.py")
+            git_commit(str(repo_b), "feat: v2 from remote")
+            subprocess.run(["git", "-C", str(repo_b), "push"], check=True, capture_output=True)
+
+            self.assertTrue(state.start_git_op("pull"))
+            deadline = time.monotonic() + 10.0
+            while state.git_job is not None and time.monotonic() < deadline:
+                state.poll_git_job()
+                time.sleep(0.02)
+            self.assertEqual(state.git_stats.recent_commits[0].subject, "feat: v2 from remote")
+
+            # Render post-completion banner too
+            app2 = ui.App("Sync Done Banner", width=1400, height=880, headless=True)
+            try:
+                app2.run(lambda ctx: render_hibi(ctx, state, app=app2), max_frames=2)
+            finally:
+                app2.close()
+                db.conn.close()
+
+
+class UiScaleScrollAndMarkdownRenderingTests(unittest.TestCase):
+    def test_ui_scale_ctrl_plus_minus_and_zero_shortcuts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "scale_keys.db")
+            pid = db.add_project("scale-keys", tmp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+            self.assertAlmostEqual(state.ui_scale, 1.0)
+
+            ctx = ui.UI()
+
+            def _send_key(key: ui.Key, mods: ui.Mod) -> None:
+                ctx.set_viewport(1280, 800, 1.0)
+                ctx.input_key(key, True, mods)
+                ctx.begin_frame(1 / 60)
+                tok = ui._context_var.push_current_ui(ctx)
+                try:
+                    render_hibi(ctx, state)
+                finally:
+                    ui._context_var.pop_current_ui(tok)
+                ctx.end_frame()
+                ctx.input_key(key, False, mods)
+
+            # Ctrl+= and Ctrl+Shift+= (Ctrl++) both zoom in
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.05)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL | ui.Mod.SHIFT)
+            self.assertAlmostEqual(state.ui_scale, 1.10)
+            self.assertEqual(db.get_setting("font_scale"), "1.1")
+            self.assertAlmostEqual(ctx.theme.font_scale, 1.10, places=2)
+            self.assertGreater(ctx.theme.control_md, 32.0)
+
+            # Ctrl+- zooms out
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.05)
+
+            # Clamp at upper & lower bounds
+            state.set_ui_scale(1.58)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.60)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.60)
+
+            state.set_ui_scale(0.82)
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 0.80)
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 0.80)
+
+            # Ctrl+0 resets to 1.00x
+            _send_key(ui.Key.NUM_0, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.00)
+            self.assertEqual(db.get_setting("font_scale"), "1.0")
+            db.conn.close()
+
+    def test_all_tabs_have_scroll_containers_and_scroll_cleanly(self) -> None:
+        views_dir = Path(__file__).resolve().parents[1] / "src" / "hibi" / "views"
+        for view_file in (
+            "startup.py",
+            "dashboard.py",
+            "pomodoro.py",
+            "tasks.py",
+            "git_view.py",
+            "notes.py",
+            "workspace.py",
+            "settings.py",
+            "goals.py",
+        ):
+            src_txt = (views_dir / view_file).read_text(encoding="utf-8")
+            self.assertIn("ui.scroll(", src_txt, f"{view_file} must provide a scroll container")
+
+        app_txt = (Path(__file__).resolve().parents[1] / "src" / "hibi" / "app.py").read_text(encoding="utf-8")
+        self.assertIn('ui.scroll("sidebar_scroll"', app_txt)
+
+        # Render every view & every tab at zoomed 1.35x UI scale on a compact 1024x640 viewport + wheel scroll
+        repo_root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "scroll_all.db")
+            pid = db.add_project("scroll-proj", repo_root)
+            db.add_task(pid, "Scroll verification task", priority="high", col="in_progress", due_date="2026-12-05")
+            db.add_note(pid, title="Scroll Note", folder="Docs", content="# Scroll\n\n- [ ] Check\n")
+
+            state = HibiState(db=db)
+            state.set_ui_scale(1.35)
+            state.select_project(pid)
+
+            states_to_visit = [
+                ("dashboard", None),
+                ("pomodoro", ("pomo_tab", 0)),
+                ("pomodoro", ("pomo_tab", 1)),
+                ("tasks", ("tasks_tab", 0)),
+                ("tasks", ("tasks_tab", 1)),
+                ("tasks", ("tasks_tab", 2)),
+                ("tasks", ("tasks_tab", 3)),
+                ("git", ("git_tab", 0)),
+                ("git", ("git_tab", 1)),
+                ("git", ("git_tab", 2)),
+                ("git", ("git_tab", 3)),
+                ("notes", ("notes_mode", 0)),
+                ("notes", ("notes_mode", 1)),
+                ("notes", ("notes_mode", 2)),
+                ("workspace", ("workspace_tab", 0)),
+                ("workspace", ("workspace_tab", 1)),
+                ("workspace", ("workspace_tab", 2)),
+                ("workspace", ("workspace_tab", 3)),
+                ("settings", ("settings_tab_request", 0)),
+                ("settings", ("settings_tab_request", 1)),
+                ("settings", ("settings_tab_request", 2)),
+                ("settings", ("settings_tab_request", 3)),
+                ("settings", ("settings_tab_request", 4)),
+            ]
+
+            app = ui.App("Scroll All Tabs Test", width=1024, height=640, headless=True)
+            try:
+                for view_name, sub in states_to_visit:
+                    state.current_view = view_name
+                    if sub is not None:
+                        setattr(state, sub[0], sub[1])
+
+                    def _step(ctx: ui.UI) -> None:
+                        ctx.input_scroll(0.0, -140.0)
+                        render_hibi(ctx, state, app=app)
+
+                    app.run(_step, max_frames=2)
+            finally:
+                app.close()
+                db.conn.close()
+
+    def test_markdown_lsp_removed_and_markdown_spacing_and_rendering_fixed(self) -> None:
+        import importlib.util
+        from hibi.markdown_view import (
+            CalloutBlock,
+            FrontmatterBlock,
+            HeadingBlock,
+            ListBlock,
+            MarkdownViewResult,
+            TableBlock,
+            _tokenize_spans_to_clusters,
+            extract_heading_lines,
+            markdown_apply_task,
+            parse_inline_spans,
+            parse_markdown_document,
+            resolve_wikilink_note,
+        )
+        import hibi.views.notes as notes_view
+        import hibi.views.tasks as tasks_view
+
+        # 1) Markdown LSP module & state attributes are completely removed
+        self.assertIsNone(importlib.util.find_spec("hibi.markdown_lsp"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "md_render.db")
+            pid = db.add_project("md-proj", tmp)
+            state = HibiState(db=db)
+            self.assertFalse(hasattr(state, "markdown_lsp_enabled"))
+            self.assertFalse(hasattr(state, "markdown_lsp_cmd"))
+            self.assertFalse(hasattr(state, "trigger_format_note"))
+
+            # 2) YAML frontmatter, HTML comments, GFM callouts, tables with [[Target|Alias]], and nested checklists
+            doc = (
+                "---\n"
+                "title: Architecture Spec\n"
+                "tags: [docs, design]\n"
+                "---\n"
+                "# Architecture Spec\n\n"
+                "Inline (`code`), **bold**, *italic*, snake_case_var, and [[Design Spec|Custom Alias]].\n\n"
+                "- [ ] Linked step <!-- task:abc12345 --> with `<!-- kept -->`\n"
+                "  - [x] Nested done step\n\n"
+                "> [!WARNING] Migration Notice\n"
+                "> Back up SQLite before upgrading.\n\n"
+                "| Module | Pipe Code | Wiki Pipe |\n"
+                "| --- | :---: | ---: |\n"
+                "| `db.py` | `a | b` | See [[Design Spec|Spec]] |\n"
+            )
+            blocks = parse_markdown_document(doc)
+            self.assertIsInstance(blocks[0], FrontmatterBlock)
+            self.assertEqual(dict(blocks[0].items)["title"], "Architecture Spec")
+            # Frontmatter must NOT become a Setext H2 heading
+            self.assertIsInstance(blocks[1], HeadingBlock)
+            self.assertEqual(blocks[1].level, 1)
+            self.assertEqual(blocks[1].text, "Architecture Spec")
+            self.assertEqual(extract_heading_lines(doc)["architecture-spec"], 5)
+
+            # HTML comments stripped outside backticks while keeping backtick code intact & exact source_line
+            list_blk = next(b for b in blocks if isinstance(b, ListBlock))
+            self.assertTrue(list_blk.tight)
+            top_item = list_blk.items[0]
+            self.assertEqual(top_item.source_line, 8)
+            self.assertNotIn("task:abc12345", " ".join(top_item.lead_lines))
+            self.assertIn("`<!-- kept -->`", " ".join(top_item.lead_lines))
+            sub_list = next(b for b in top_item.children if isinstance(b, ListBlock))
+            self.assertEqual(sub_list.items[0].source_line, 9)
+            self.assertTrue(sub_list.items[0].checked)
+
+            # Toggling task checkbox updates exact line in frontmatter-prefixed document
+            toggled_doc = markdown_apply_task(
+                doc,
+                MarkdownViewResult(task_toggled=True, task_line=top_item.source_line, task_checked=True),
+            )
+            self.assertIn("- [x] Linked step <!-- task:abc12345 -->", toggled_doc)
+
+            # GFM Callout & Table with unescaped pipe inside [[Design Spec|Spec]] and `a | b`
+            callout_blk = next(b for b in blocks if isinstance(b, CalloutBlock))
+            self.assertEqual(callout_blk.kind, "WARNING")
+            self.assertEqual(callout_blk.title, "Migration Notice")
+
+            tbl_blk = next(b for b in blocks if isinstance(b, TableBlock))
+            self.assertEqual(tbl_blk.alignments, ("left", "center", "right"))
+            self.assertEqual(tbl_blk.rows[0][1], "`a | b`")
+            self.assertEqual(tbl_blk.rows[0][2], "See [[Design Spec|Spec]]")
+
+            # 3) Word-cluster inline spacing: (`code`), keeps '(', 'code', '),' in ONE cluster & snake_case stays plain
+            inline_spans = parse_inline_spans("Check (`code`), snake_case_var, and [[Folder/Design Spec#Model|Alias]].")
+            self.assertFalse(any(sp.italic for sp in inline_spans))
+            wl_span = next(sp for sp in inline_spans if sp.is_wikilink)
+            self.assertEqual(wl_span.text, "Alias")
+            self.assertEqual(wl_span.link, "wikilink:Folder/Design Spec#Model")
+
+            ctx_m = ui.UI(width=800, height=600)
+            clusters, _ = _tokenize_spans_to_clusters(
+                ctx_m,
+                inline_spans,
+                base_font_size=14.0,
+                heading_level=0,
+                max_line_w=600.0,
+                is_rtl=False,
+                scale=1.0,
+            )
+            # Cluster 1 must group '(', 'code', and '),' contiguously without splitting punctuation away
+            code_cluster = clusters[1]
+            self.assertEqual([p.text for p in code_cluster.pieces], ["(", "code", "),"])
+            self.assertLessEqual(code_cluster.pieces[1].margin_l, 1.0)
+            self.assertLessEqual(code_cluster.pieces[1].margin_r, 1.0)
+
+            # 4) Toolbar block snippet insertion adds proper blank-line separation mid-line
+            n_spec = db.add_note(
+                pid,
+                title="Design Spec",
+                folder="Folder",
+                content="# Design Spec\n\n## Model\nDetails.",
+                tags=["docs"],
+            )
+            matched_n, anchor = resolve_wikilink_note("wikilink:Folder/Design Spec#Model", db.list_notes(pid))
+            self.assertIsNotNone(matched_n)
+            self.assertEqual(matched_n["id"], n_spec)
+            self.assertEqual(anchor, "Model")
+
+            notes_view._buf_content = "Existing paragraph without newline."
+            notes_view._use_code_editor = True
+            notes_view._ed_cursor_byte = len(notes_view._buf_content.encode("utf-8"))
+            notes_view._append_snippet("## Heading 2\n", block=True, blank_line_before=True)
+            self.assertEqual(notes_view._buf_content, "Existing paragraph without newline.\n\n## Heading 2\n")
+
+            # 5) Headless UI render across Notes (Split, Reader @ 1.25x, RTL), Tasks Inspector, and Workspace
+            n_rich = db.add_note(pid, title="Rich Note", folder="Architecture", content=doc, tags=["docs"])
+            n_rtl = db.add_note(
+                pid,
+                title="یادداشت فارسی",
+                folder="RTL",
+                content="# عنوان فارسی\n\nمتن با **تاکید** و `کد` و [[Design Spec|مشخصات]].\n\n- [ ] گام اول\n",
+            )
+            tid = db.add_task(pid, "Task with Markdown", description=doc, col="in_progress")
+
+            state.select_project(pid)
+            app = ui.App("Markdown Render Test", width=1360, height=860, headless=True)
+            try:
+                state.current_view = "notes"
+                state.selected_note_id = n_rich
+                state.notes_mode = 1
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.notes_mode = 2
+                state.set_ui_scale(1.25)
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.set_language("fa")
+                state.selected_note_id = n_rtl
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=3)
+
+                state.set_language("en")
+                state.set_ui_scale(1.0)
+                state.current_view = "tasks"
+                state.selected_task_id = tid
+                tasks_view._insp_md_mode = 0
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                tasks_view._insp_md_mode = 2
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+
+                state.current_view = "workspace"
+                state.workspace_tab = 0
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                state.workspace_tab = 3
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                tasks_view._insp_md_mode = 0
+                app.close()
+                db.conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()
