@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 import zlib
 import nexa as ui
+from nexa._context_var import get_current_ui
 
 from ..db import parse_iso_date
 from ..i18n import rtl_input, rtl_search, rtl_textarea, tr
@@ -164,7 +165,10 @@ def draw_tasks(state: HibiState) -> None:
 
     ms_kind_lbl = tr(state, "milestone") if state.is_rtl else f"⚑ {tr(state, 'milestone')}"
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=28, gap=16, direction=state.direction):
+    with (
+        ui.scroll("tasks_scroll", width=ui.FILL, height=ui.FILL),
+        ui.column(width=ui.FILL, pad=28, gap=16, direction=state.direction),
+    ):
         # --- Header Row (Title + Add Task / Milestone Button) ---
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=16, wrap=True):
             with ui.column(gap=4, width=ui.GROW()):
@@ -376,7 +380,9 @@ def _draw_todo_and_inspector(state: HibiState, tasks: list[dict], all_tags: list
         _load_inspector(selected_task)
 
     # Spacious Open-Gap Two-Pane Layout
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+    vh = float(get_current_ui().viewport_size.y)
+    pane_h = max(480.0, vh - (420.0 if _show_creator_drawer else 255.0))
+    with ui.row(width=ui.FILL, height=pane_h, gap=24, align=ui.Align.STRETCH):
         # Pane 1: Clickable Task & Milestone Cards
         with ui.scroll("todo_list_scroll", width=ui.GROW(52), height=ui.FILL):
             with ui.column(width=ui.FILL, gap=14, pad_bottom=10):
@@ -864,7 +870,10 @@ def _draw_kanban_tab(state: HibiState, tasks: list[dict], all_tags: list[str]) -
     int_to_task: dict[int, dict] = {}
     deferred_action: tuple[str, str, str] | None = None
 
-    with ui.kanban("hibi_kanban_board") as kb:
+    with (
+        ui.scroll("tasks_kanban_scroll", width=ui.FILL, horizontal=True),
+        ui.kanban("hibi_kanban_board") as kb,
+    ):
         for col_idx, (col_key, col_en) in enumerate(KANBAN_COLS):
             col_label = _kanban_col_label(state, col_key, col_en)
             col_tasks = [t for t in board_tasks if t["col"] == col_key]
@@ -1075,13 +1084,15 @@ def _draw_gantt_tab(state: HibiState, tasks: list[dict]) -> None:
             )
         )
 
+    vh = float(get_current_ui().viewport_size.y)
+    gantt_h = max(420.0, float(len(gantt_items)) * 40.0 + 88.0, vh - 285.0)
     updated_tasks, clicked_idx = ui.gantt(
         "hibi_gantt",
         gantt_items,
         origin_ui,
         35,
         day_width=30.0,
-        height=ui.GROW(),
+        height=gantt_h,
         today=3,
     )
     for orig_t, upd in zip(tasks, updated_tasks):

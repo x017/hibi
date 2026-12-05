@@ -556,7 +556,10 @@ def draw_git_view(state: HibiState) -> None:
     staged_cnt = sum(1 for f in gs.status_files if f.staged)
     unstaged_cnt = sum(1 for f in gs.status_files if f.has_unstaged)
 
-    with ui.column(width=ui.FILL, height=ui.FILL, pad=28, gap=16, direction=state.direction):
+    with (
+        ui.scroll("git_scroll", width=ui.FILL, height=ui.FILL),
+        ui.column(width=ui.FILL, pad=28, gap=16, direction=state.direction),
+    ):
         # --- Top Header ---
         with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
             with ui.column(gap=4, width=ui.GROW()):
@@ -704,7 +707,8 @@ def _draw_changes_and_branches_tab(state: HibiState, repo_path: str) -> None:
     if _lazy_subpane > 2 or _lazy_subpane < 0:
         _lazy_subpane = 0
 
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+    pane_h = max(560.0, vh - 235.0 - seq_extra)
+    with ui.row(width=ui.FILL, height=pane_h, gap=24, align=ui.Align.STRETCH):
         # ================= LEFT PANE: Files / Branches / Stashes =================
         with ui.column(width=ui.GROW(40), height=ui.FILL, gap=14):
             prev_sub = _lazy_subpane
@@ -1748,7 +1752,8 @@ def _draw_commit_log_tab(state: HibiState, repo_path: str) -> None:
     if _cg_selected_idx >= len(gs.recent_commits):
         _cg_selected_idx = 0
 
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+    pane_h = max(560.0, vh - 235.0 - _git_banners_extra_h(state))
+    with ui.row(width=ui.FILL, height=pane_h, gap=24, align=ui.Align.STRETCH):
         # Left Card: Commit History & Branch Lanes
         with ui.card(width=490, height=ui.FILL, pad=20, gap=12):
             with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=10):
@@ -1965,8 +1970,8 @@ def _draw_blame_and_console_tab(state: HibiState, project_id: str, repo_path: st
     vh = _viewport_h()
     term = _ensure_terminal(repo_path, project_id)
 
-    with ui.column(width=ui.FILL, height=ui.GROW(), gap=20):
-        with ui.card(width=ui.FILL, height=ui.GROW(), pad=20, gap=14):
+    with ui.column(width=ui.FILL, gap=20):
+        with ui.card(width=ui.FILL, pad=20, gap=14):
             target_file = ""
             with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=12):
                 ui.icon(ui.Icon.CODE, size=18, color=ui.Color.ACCENT)
@@ -2045,7 +2050,8 @@ def _draw_reflog_and_worktrees_tab(state: HibiState, repo_path: str) -> None:
     if _recovery_subpane > 2 or _recovery_subpane < 0:
         _recovery_subpane = 0
 
-    with ui.row(width=ui.FILL, height=ui.GROW(), gap=24, align=ui.Align.STRETCH):
+    pane_h = max(540.0, vh - 235.0 - _git_banners_extra_h(state))
+    with ui.row(width=ui.FILL, height=pane_h, gap=24, align=ui.Align.STRETCH):
         # Left Column: Reflog | Worktrees | Remotes
         with ui.column(width=ui.GROW(42), height=ui.FILL, gap=14):
             _recovery_subpane = ui.segmented(

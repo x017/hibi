@@ -1465,5 +1465,333 @@ class LazyGitFullRouteTests(unittest.TestCase):
                 db.conn.close()
 
 
+class UiScaleScrollAndMarkdownLspTests(unittest.TestCase):
+    def test_ui_scale_ctrl_plus_minus_and_zero_shortcuts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "scale_keys.db")
+            pid = db.add_project("scale-keys", tmp)
+            state = HibiState(db=db)
+            state.select_project(pid)
+            self.assertAlmostEqual(state.ui_scale, 1.0)
+
+            ctx = ui.UI()
+
+            def _send_key(key: ui.Key, mods: ui.Mod) -> None:
+                ctx.set_viewport(1280, 800, 1.0)
+                ctx.input_key(key, True, mods)
+                ctx.begin_frame(1 / 60)
+                tok = ui._context_var.push_current_ui(ctx)
+                try:
+                    render_hibi(ctx, state)
+                finally:
+                    ui._context_var.pop_current_ui(tok)
+                ctx.end_frame()
+                ctx.input_key(key, False, mods)
+
+            # Ctrl+= and Ctrl+Shift+= (Ctrl++) both zoom in
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.05)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL | ui.Mod.SHIFT)
+            self.assertAlmostEqual(state.ui_scale, 1.10)
+            self.assertEqual(db.get_setting("font_scale"), "1.1")
+            self.assertAlmostEqual(ctx.theme.font_scale, 1.10, places=2)
+            self.assertGreater(ctx.theme.control_md, 32.0)
+
+            # Ctrl+- zooms out
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.05)
+
+            # Clamp at upper & lower bounds
+            state.set_ui_scale(1.58)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.60)
+            _send_key(ui.Key.EQUAL, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.60)
+
+            state.set_ui_scale(0.82)
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 0.80)
+            _send_key(ui.Key.MINUS, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 0.80)
+
+            # Ctrl+0 resets to 1.00x
+            _send_key(ui.Key.NUM_0, ui.Mod.CTRL)
+            self.assertAlmostEqual(state.ui_scale, 1.00)
+            self.assertEqual(db.get_setting("font_scale"), "1.0")
+            db.conn.close()
+
+    def test_all_tabs_have_scroll_containers_and_scroll_cleanly(self) -> None:
+        views_dir = Path(__file__).resolve().parents[1] / "src" / "hibi" / "views"
+        for view_file in (
+            "startup.py",
+            "dashboard.py",
+            "pomodoro.py",
+            "tasks.py",
+            "git_view.py",
+            "notes.py",
+            "workspace.py",
+            "settings.py",
+            "goals.py",
+        ):
+            src_txt = (views_dir / view_file).read_text(encoding="utf-8")
+            self.assertIn("ui.scroll(", src_txt, f"{view_file} must provide a scroll container")
+
+        app_txt = (Path(__file__).resolve().parents[1] / "src" / "hibi" / "app.py").read_text(encoding="utf-8")
+        self.assertIn('ui.scroll("sidebar_scroll"', app_txt)
+
+        # Render every view & every tab at zoomed 1.35x UI scale on a compact 1024x640 viewport + wheel scroll
+        repo_root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "scroll_all.db")
+            pid = db.add_project("scroll-proj", repo_root)
+            db.add_task(pid, "Scroll verification task", priority="high", col="in_progress", due_date="2026-12-05")
+            db.add_note(pid, title="Scroll Note", folder="Docs", content="# Scroll\n\n- [ ] Check\n")
+
+            state = HibiState(db=db)
+            state.set_ui_scale(1.35)
+            state.select_project(pid)
+
+            states_to_visit = [
+                ("dashboard", None),
+                ("pomodoro", ("pomo_tab", 0)),
+                ("pomodoro", ("pomo_tab", 1)),
+                ("tasks", ("tasks_tab", 0)),
+                ("tasks", ("tasks_tab", 1)),
+                ("tasks", ("tasks_tab", 2)),
+                ("tasks", ("tasks_tab", 3)),
+                ("git", ("git_tab", 0)),
+                ("git", ("git_tab", 1)),
+                ("git", ("git_tab", 2)),
+                ("git", ("git_tab", 3)),
+                ("notes", ("notes_mode", 0)),
+                ("notes", ("notes_mode", 1)),
+                ("notes", ("notes_mode", 2)),
+                ("workspace", ("workspace_tab", 0)),
+                ("workspace", ("workspace_tab", 1)),
+                ("workspace", ("workspace_tab", 2)),
+                ("workspace", ("workspace_tab", 3)),
+                ("settings", ("settings_tab_request", 0)),
+                ("settings", ("settings_tab_request", 1)),
+                ("settings", ("settings_tab_request", 2)),
+                ("settings", ("settings_tab_request", 3)),
+                ("settings", ("settings_tab_request", 4)),
+            ]
+
+            app = ui.App("Scroll All Tabs Test", width=1024, height=640, headless=True)
+            try:
+                for view_name, sub in states_to_visit:
+                    state.current_view = view_name
+                    if sub is not None:
+                        setattr(state, sub[0], sub[1])
+
+                    def _step(ctx: ui.UI) -> None:
+                        ctx.input_scroll(0.0, -140.0)
+                        render_hibi(ctx, state, app=app)
+
+                    app.run(_step, max_frames=2)
+            finally:
+                app.close()
+                db.conn.close()
+
+    def test_markdown_lsp_diagnostics_completions_hover_format_and_stdio_bridge(self) -> None:
+        import sys
+        import time
+        from hibi.markdown_lsp import (
+            ExternalMarkdownLspClient,
+            analyze_markdown,
+            apply_completion,
+            apply_quick_fix,
+            char_index_to_byte_offset,
+            complete_at_cursor,
+            format_markdown,
+            hover_at_cursor,
+            rename_wikilinks_across_project,
+        )
+        import hibi.views.notes as notes_view
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "md_lsp.db")
+            pid = db.add_project("lsp-proj", tmp)
+            n_spec = db.add_note(
+                pid,
+                title="Design Spec",
+                folder="Architecture",
+                content="# Design Spec\n\nCore architecture summary.\n\n## Data Model\nSQLite WAL tables.\n",
+                tags=["design"],
+            )
+            tid = db.add_task(pid, "Implement LSP diagnostics", priority="high", col="todo", tags=["docs"])
+
+            doc = (
+                "# Main Doc\n\n"
+                "### Skipped Level\n\n"
+                "Valid: [[Design Spec#Data Model|Model]] and `[[Ignored In Inline Code]]`.\n"
+                "Broken: [[Missing Target]] and [[Design Spec#NoSuchHeading]].\n"
+                "Links: [bad frag](#missing-anchor) and [empty]() and [gone](nope.md).\n"
+                "Task ref: [task:ghost_task] and [task:" + tid + "].\n\n"
+                "| Col1 | Col2 |\n"
+                "| --- | --- |\n"
+                "| only_one_cell |\n\n"
+                "```python\n"
+                "# [[Ignored Inside Code Fence]]\n"
+                "x = 1\n"
+            )
+            notes = db.list_notes(pid)
+            tasks = db.list_tasks(pid)
+            analysis = analyze_markdown(
+                doc,
+                current_note_id="",
+                repo_path=tmp,
+                project_notes=notes,
+                project_tasks=tasks,
+            )
+            codes = {d.code for d in analysis.diagnostics}
+            self.assertIn("MD001/heading-increment", codes)
+            self.assertIn("hibi/unresolved-wikilink", codes)
+            self.assertIn("hibi/unresolved-wikilink-heading", codes)
+            self.assertIn("MD051/link-fragments", codes)
+            self.assertIn("MD042/no-empty-links", codes)
+            self.assertIn("hibi/missing-file-link", codes)
+            self.assertIn("hibi/stale-task-ref", codes)
+            self.assertIn("MD056/table-column-count", codes)
+            self.assertIn("MD031/unclosed-fence", codes)
+            # Ensure inline code and fenced code wiki-links were NOT reported
+            messages = "\n".join(d.message for d in analysis.diagnostics)
+            self.assertNotIn("Ignored In Inline Code", messages)
+            self.assertNotIn("Ignored Inside Code Fence", messages)
+
+            # Quick-fix closes the unclosed fence
+            fence_diag = next(d for d in analysis.diagnostics if d.code == "MD031/unclosed-fence")
+            fixed_doc = apply_quick_fix(doc, fence_diag)
+            self.assertIsNotNone(fixed_doc)
+            assert fixed_doc is not None
+            self.assertTrue(fixed_doc.endswith("```\n"))
+
+            # Multi-byte UTF-8 cursor completion: Japanese + Persian prefix before `[[Des`
+            utf8_doc = "日々 یادداشت — see [[Des"
+            cur_b = char_index_to_byte_offset(utf8_doc, len(utf8_doc))
+            cmp_items = complete_at_cursor(
+                utf8_doc,
+                cur_b,
+                project_notes=notes,
+                project_tags=["design", "urgent"],
+                project_tasks=tasks,
+            )
+            self.assertTrue(any(it.insert_text == "[[Design Spec]]" for it in cmp_items))
+            picked = next(it for it in cmp_items if it.insert_text == "[[Design Spec]]")
+            merged, new_cur_b = apply_completion(utf8_doc, picked)
+            self.assertEqual(merged, "日々 یادداشت — see [[Design Spec]]")
+            self.assertEqual(new_cur_b, len(merged.encode("utf-8")))
+
+            # Heading completion inside `[[Design Spec#`
+            sec_doc = "Jump [[Design Spec#dat"
+            sec_items = complete_at_cursor(sec_doc, len(sec_doc.encode("utf-8")), project_notes=notes)
+            self.assertTrue(any("[[Design Spec#data-model]]" == it.insert_text for it in sec_items))
+
+            # Tag, @task, ```lang, and /slash snippet completions
+            tag_items = complete_at_cursor("Tagged #des", len("Tagged #des"), project_tags=["design", "ops"])
+            self.assertEqual(tag_items[0].insert_text, "#design ")
+            task_items = complete_at_cursor("@Implement", len("@Implement"), project_tasks=tasks)
+            self.assertIn(f"<!-- task:{tid} -->", task_items[0].insert_text)
+            lang_items = complete_at_cursor("```py", len("```py"))
+            self.assertTrue(lang_items[0].label.startswith("```python"))
+            slash_items = complete_at_cursor("/tab", len("/tab"))
+            self.assertEqual(slash_items[0].label, "/table")
+
+            # Hover & Go-to-Definition resolution
+            hover_pos = doc.index("Design Spec#Data Model") + 3
+            hv = hover_at_cursor(
+                doc,
+                char_index_to_byte_offset(doc, hover_pos),
+                project_notes=notes,
+                project_tasks=tasks,
+            )
+            self.assertIsNotNone(hv)
+            assert hv is not None
+            self.assertEqual(hv.target_note_id, n_spec)
+            self.assertEqual(hv.target_line, 5)
+
+            # Document formatting aligns GFM tables & normalizes checklists without touching fenced code
+            messy = "#   Title  \n* [X]   ship it  \n\n\n\n| A | LongerHeader |\n|---|---|\n| 1 | 2 |\n\n```py\nx =   1\n```\n"
+            formatted = format_markdown(messy)
+            self.assertIn("# Title\n", formatted)
+            self.assertIn("- [x] ship it\n", formatted)
+            self.assertIn("| A   | LongerHeader |", formatted)
+            self.assertIn("x =   1", formatted)
+
+            # Project-wide wiki-link rename
+            n_ref = db.add_note(
+                pid,
+                title="Referrer",
+                folder="Docs",
+                content="Check [[Design Spec]] and [[Design Spec#Data Model|Model]]\n```\n[[Design Spec]]\n```\n",
+            )
+            n_upd, l_upd = rename_wikilinks_across_project(db, pid, "Design Spec", "System Architecture")
+            self.assertEqual((n_upd, l_upd), (1, 2))
+            updated_ref = db.get_note(n_ref)["content"]
+            self.assertIn("[[System Architecture]]", updated_ref)
+            self.assertIn("[[System Architecture#Data Model|Model]]", updated_ref)
+            # Fenced block inside Referrer remained untouched!
+            self.assertIn("```\n[[Design Spec]]\n```", updated_ref)
+
+            # Real JSON-RPC 2.0 over stdio bridge test using a mock stdio LSP script
+            mock_srv = Path(tmp) / "mock_md_lsp.py"
+            mock_srv.write_text(
+                "import json, sys\n"
+                "def send(obj):\n"
+                "    b = json.dumps(obj).encode('utf-8')\n"
+                "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+                "    sys.stdout.buffer.flush()\n"
+                "while True:\n"
+                "    ln = sys.stdin.buffer.readline()\n"
+                "    if not ln: break\n"
+                "    n = int(ln.decode().split(':')[1].strip())\n"
+                "    sys.stdin.buffer.readline()\n"
+                "    msg = json.loads(sys.stdin.buffer.read(n).decode('utf-8'))\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        send({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'capabilities': {}}})\n"
+                "    elif msg.get('method') in ('textDocument/didOpen', 'textDocument/didChange'):\n"
+                "        uri = msg['params']['textDocument']['uri']\n"
+                "        send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {\n"
+                "            'uri': uri,\n"
+                "            'diagnostics': [{'range': {'start': {'line': 0, 'character': 0}, 'end': {'line': 0, 'character': 5}}, 'severity': 2, 'code': 'ext-01', 'source': 'mock-marksman', 'message': 'External stdio LSP diagnostic'}]\n"
+                "        }})\n",
+                encoding="utf-8",
+            )
+            client = ExternalMarkdownLspClient()
+            try:
+                cmd_str = f"{sys.executable} {mock_srv}"
+                self.assertTrue(client.ensure_started(tmp, custom_cmd=cmd_str))
+                uri = (Path(tmp) / "doc.md").resolve().as_uri()
+                ext_diags = []
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    ext_diags = client.sync_document(uri, "# Test\n")
+                    if ext_diags:
+                        break
+                    time.sleep(0.03)
+                self.assertEqual(len(ext_diags), 1)
+                self.assertEqual(ext_diags[0].message, "External stdio LSP diagnostic")
+                self.assertEqual(ext_diags[0].source, "mock-marksman")
+            finally:
+                client.stop()
+
+            # Headless UI render of Notes Studio with LSP Inspector Panel open
+            state = HibiState(db=db)
+            state.select_project(pid)
+            state.current_view = "notes"
+            state.selected_note_id = n_ref
+            notes_view._show_lsp_panel = True
+            app = ui.App("Notes LSP UI Test", width=1360, height=860, headless=True)
+            try:
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+                notes_view._lsp_panel_tab = 1
+                app.run(lambda ctx: render_hibi(ctx, state, app=app), max_frames=2)
+            finally:
+                notes_view._show_lsp_panel = False
+                notes_view._lsp_panel_tab = 0
+                app.close()
+                db.conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

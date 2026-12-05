@@ -18,6 +18,7 @@ from datetime import date, timedelta
 import time
 
 import nexa as ui
+from nexa._context_var import get_current_ui
 
 from ..i18n import rtl_input, rtl_search, tr
 from ..pomodoro import (
@@ -455,7 +456,7 @@ def draw_pomodoro(state: HibiState) -> None:
         # Centered architectural frame (`max-w-xl` = 620px with subtle side borders like Pomodorus)
         with ui.column(
             width=ui.FILL,
-            max_width=640.0,
+            max_width=round(640.0 * max(1.0, min(1.35, state.ui_scale))),
             height=ui.FILL,
             border_color=pal.border,
             pad_x=28.0,
@@ -520,25 +521,28 @@ def _draw_timer_stage_tab(state: HibiState, pid: str, pal: _PomoPalette, now: fl
 
     pomo = state.pomodoro
     sess = pomo.session
+    vh = float(get_current_ui().viewport_size.y)
+    stage_pad_y = max(20.0, (vh - 540.0 * state.ui_scale) * 0.42)
 
-    with ui.column(
-        width=ui.FILL,
-        height=ui.GROW(),
-        align=ui.Align.CENTER,
-        justify=ui.Justify.CENTER,
-        gap=0.0,
-    ):
-        if sess is None:
-            if _picker_open:
-                _draw_task_picker_dialog(state, pid, pal)
-            elif _settings_open:
-                _draw_intervals_dialog(state, pal)
+    with ui.scroll("pomo_stage_scroll", width=ui.FILL, height=ui.GROW()):
+        with ui.column(
+            width=ui.FILL,
+            pad_y=stage_pad_y,
+            align=ui.Align.CENTER,
+            justify=ui.Justify.CENTER,
+            gap=0.0,
+        ):
+            if sess is None:
+                if _picker_open:
+                    _draw_task_picker_dialog(state, pid, pal)
+                elif _settings_open:
+                    _draw_intervals_dialog(state, pal)
+                else:
+                    _draw_start_screen(state, pid, pal)
+            elif sess.is_ringing(now):
+                _draw_ringing_screen(state, sess, pal, now)
             else:
-                _draw_start_screen(state, pid, pal)
-        elif sess.is_ringing(now):
-            _draw_ringing_screen(state, sess, pal, now)
-        else:
-            _draw_running_screen(state, sess, pal, now)
+                _draw_running_screen(state, sess, pal, now)
 
 
 def _draw_start_screen(state: HibiState, pid: str, pal: _PomoPalette) -> None:

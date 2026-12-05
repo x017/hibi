@@ -13,6 +13,7 @@ from .customization import (
 )
 from .git_info import git_stage_all
 from .i18n import locale_manager, tr
+from .markdown_lsp import shutdown_markdown_lsp
 from .pomodoro import format_pomo_clock, format_pomo_elapsed_clock, format_pomo_ring
 from .state import ACCENT_MAP, HibiState, format_duration
 from .views.dashboard import draw_dashboard
@@ -276,29 +277,35 @@ def _build_commands(state: HibiState, app: Optional[ui.App] = None) -> tuple[lis
             ui.Icon.PALETTE,
             lambda target=tid: state.set_theme(target),
         )
-    def _set_scale(delta: Optional[float]) -> None:
-        new_scale = 1.0 if delta is None else round(max(0.8, min(1.6, state.font_scale + delta)), 2)
-        state.font_scale = new_scale
-        state.db.set_setting("font_scale", str(new_scale))
-
     add(
-        "Increase Font Scale (+5%)",
+        "Increase Font Scale / UI Zoom (+5%)",
         "Preferences",
         ui.Icon.PLUS,
-        lambda: _set_scale(0.05),
+        lambda: state.step_ui_scale(0.05),
+        "Ctrl+=",
     )
     add(
-        "Decrease Font Scale (-5%)",
+        "Decrease Font Scale / UI Zoom (-5%)",
         "Preferences",
         ui.Icon.MINUS,
-        lambda: _set_scale(-0.05),
+        lambda: state.step_ui_scale(-0.05),
+        "Ctrl+-",
     )
     add(
-        "Reset Font Scale (1.00x)",
+        "Reset Font Scale / UI Zoom (1.00x)",
         "Preferences",
         ui.Icon.ROTATE_CCW,
-        lambda: _set_scale(None),
+        lambda: state.step_ui_scale(None),
+        "Ctrl+0",
     )
+    if state.active_project:
+        add(
+            "Notes: Format Markdown Document (LSP)",
+            "Notes",
+            ui.Icon.CODE,
+            lambda: (setattr(state, "current_view", "notes"), setattr(state, "trigger_format_note", True)),
+            "Ctrl+Shift+F",
+        )
     add(
         "Toggle Fullscreen (F11)",
         "Preferences",
@@ -323,10 +330,33 @@ def _handle_global_shortcuts(ctx: ui.UI, state: HibiState, app: Optional[ui.App]
     if ctx.shortcut(ui.Mod.NONE, ui.Key.F11):
         _toggle_fullscreen(app, state)
 
+    # Global UI Scale shortcuts: Ctrl/Cmd + (+/=), Ctrl/Cmd + (-/_), Ctrl/Cmd + 0
+    if (
+        ctx.shortcut(ui.Mod.PRIMARY, ui.Key.EQUAL)
+        or ctx.shortcut(ui.Mod.CTRL, ui.Key.EQUAL)
+        or ctx.shortcut(ui.Mod.PRIMARY | ui.Mod.SHIFT, ui.Key.EQUAL)
+        or ctx.shortcut(ui.Mod.CTRL | ui.Mod.SHIFT, ui.Key.EQUAL)
+    ):
+        state.step_ui_scale(0.05)
+    elif (
+        ctx.shortcut(ui.Mod.PRIMARY, ui.Key.MINUS)
+        or ctx.shortcut(ui.Mod.CTRL, ui.Key.MINUS)
+        or ctx.shortcut(ui.Mod.PRIMARY | ui.Mod.SHIFT, ui.Key.MINUS)
+        or ctx.shortcut(ui.Mod.CTRL | ui.Mod.SHIFT, ui.Key.MINUS)
+    ):
+        state.step_ui_scale(-0.05)
+    elif ctx.shortcut(ui.Mod.PRIMARY, ui.Key.NUM_0) or ctx.shortcut(ui.Mod.CTRL, ui.Key.NUM_0):
+        state.step_ui_scale(None)
+
     if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.K) or ctx.shortcut(ui.Mod.CTRL, ui.Key.K):
         state.cmd_palette_open = not state.cmd_palette_open
 
     if state.active_project:
+        if (
+            ctx.shortcut(ui.Mod.PRIMARY | ui.Mod.SHIFT, ui.Key.F)
+            or ctx.shortcut(ui.Mod.CTRL | ui.Mod.SHIFT, ui.Key.F)
+        ) and state.current_view == "notes":
+            state.trigger_format_note = True
         if ctx.shortcut(ui.Mod.PRIMARY, ui.Key.S) or ctx.shortcut(ui.Mod.CTRL, ui.Key.S):
             if state.current_view == "git":
                 state.trigger_save_git_editor = True
@@ -353,9 +383,10 @@ def _draw_sidebar(state: HibiState) -> None:
     now = time.monotonic()
     p_sess = state.pomodoro.session
     fa = state.is_rtl
+    eff_sb_width = round(state.sidebar_width * max(0.9, min(1.30, state.ui_scale)))
 
     with ui.column(
-        width=state.sidebar_width,
+        width=eff_sb_width,
         height=ui.FILL,
         pad=16,
         gap=8,
@@ -381,130 +412,130 @@ def _draw_sidebar(state: HibiState) -> None:
 
         ui.separator()
 
-        with ui.column(width=ui.FILL, gap=4):
-            for key, label_key, icon in NAV_KEYS:
-                selected = state.current_view == key
-                if ui.nav_item(tr(state, label_key), icon=icon, selected=selected):
-                    state.current_view = key
+        with ui.scroll("sidebar_scroll", width=ui.FILL, height=ui.GROW()):
+            with ui.column(width=ui.FILL, gap=10):
+                with ui.column(width=ui.FILL, gap=4):
+                    for key, label_key, icon in NAV_KEYS:
+                        selected = state.current_view == key
+                        if ui.nav_item(tr(state, label_key), icon=icon, selected=selected):
+                            state.current_view = key
 
-        ui.spacer()
-
-        # Live Background Git Transfer Pill (visible across all tabs while pulling/pushing)
-        if state.git_job is not None:
-            gsnap = state.git_job.snapshot()
-            gkind = gsnap["kind"]
-            s_style = (
-                ui.SpinnerStyle.DOWNLOAD
-                if gkind in ("fetch", "pull")
-                else (ui.SpinnerStyle.UPLOAD if "push" in gkind else ui.SpinnerStyle.ORBIT)
-            )
-            with ui.card(id="sidebar_git_sync_card", width=ui.FILL, pad=10, gap=6):
-                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                    ui.spinner(size=15.0, style=s_style, color=ui.Color.ACCENT)
-                    ui.label(gsnap["title"][:20])
-                    ui.spacer()
-                    if gsnap["progress"] is not None:
-                        ui.muted(f"{int(gsnap['progress'] * 100)}%")
-                    else:
-                        ui.muted(f"{gsnap['elapsed']:.1f}s")
-                ui.progress(
-                    value=gsnap["progress"] or 0.0,
-                    indeterminate=(gsnap["progress"] is None),
-                    tone=ui.Tone.ACCENT,
-                    height=3.5,
-                    width=ui.FILL,
-                )
-
-        # Live Pomodoro / Work Time Sidebar Card (accent escalation)
-        with ui.card(id="sidebar_work_card", width=ui.FILL, pad=14, gap=8):
-            if p_sess is not None:
-                ringing = p_sess.is_ringing(now)
-                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                    ui.icon(
-                        ui.Icon.BELL if ringing else ui.Icon.CLOCK,
-                        size=15,
-                        color=ui.Color.ACCENT,
+                # Live Background Git Transfer Pill (visible across all tabs while pulling/pushing)
+                if state.git_job is not None:
+                    gsnap = state.git_job.snapshot()
+                    gkind = gsnap["kind"]
+                    s_style = (
+                        ui.SpinnerStyle.DOWNLOAD
+                        if gkind in ("fetch", "pull")
+                        else (ui.SpinnerStyle.UPLOAD if "push" in gkind else ui.SpinnerStyle.ORBIT)
                     )
-                    ui.label(tr(state, "nav_pomodoro"))
-                    ui.spacer()
-                    ui.badge(
-                        "RING" if ringing else ("CHILL" if p_sess.is_break else "LIVE"),
-                        tone=ui.Tone.DANGER if ringing else ui.Tone.ACCENT,
-                    )
-
-                # Clocks always read LTR (`+۰۰:۰۴` keeps `+` on the left in RTL)
-                with ui.row(width=ui.FILL, direction=ui.TextDirection.LTR):
-                    if ringing:
-                        clk = format_pomo_ring(p_sess.ring_elapsed_seconds(now), fa=fa)
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=ui.Color.ACCENT, tabular=True, width=ui.FILL)
-                    elif p_sess.is_blackhole:
-                        clk = f"∞  {format_pomo_elapsed_clock(p_sess.elapsed_seconds(now), fa=fa)}"
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=19.0, tabular=True, width=ui.FILL)
-                    else:
-                        clk = format_pomo_clock(p_sess.remaining_seconds(now), fa=fa)
-                        ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, tabular=True, width=ui.FILL)
-
-                ui.text(
-                    p_sess.task_title or tr(state, "project_work"),
-                    size=12.0,
-                    color=ui.Color.TEXT_MUTED,
-                    width=ui.FILL,
-                )
-                with ui.id_scope("sb_pomo_active"):
-                    if ringing:
-                        if ui.button(
-                            tr(state, "pomo_confirm_work" if not p_sess.is_break else "pomo_continue_work"),
-                            variant=ui.ButtonVariant.PRIMARY,
-                            width=ui.FILL,
-                        ):
-                            if p_sess.is_break:
-                                state.pomodoro.continue_after_break(now=now)
+                    with ui.card(id="sidebar_git_sync_card", width=ui.FILL, pad=10, gap=6):
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            ui.spinner(size=15.0, style=s_style, color=ui.Color.ACCENT)
+                            ui.label(gsnap["title"][:20])
+                            ui.spacer()
+                            if gsnap["progress"] is not None:
+                                ui.muted(f"{int(gsnap['progress'] * 100)}%")
                             else:
-                                state.pomodoro.confirm_ring(now=now)
-                            state.current_view = "pomodoro"
-                    else:
-                        if ui.button(
-                            tr(state, "nav_pomodoro"),
-                            icon=ui.Icon.EXTERNAL_LINK,
-                            variant=ui.ButtonVariant.SECONDARY,
+                                ui.muted(f"{gsnap['elapsed']:.1f}s")
+                        ui.progress(
+                            value=gsnap["progress"] or 0.0,
+                            indeterminate=(gsnap["progress"] is None),
+                            tone=ui.Tone.ACCENT,
+                            height=3.5,
                             width=ui.FILL,
-                        ):
-                            state.current_view = "pomodoro"
-                            state.pomo_tab = 0
-            elif state.timer.running or state.timer.accumulated > 0:
-                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                    ui.icon(ui.Icon.CLOCK, size=15, color=ui.Color.SUCCESS)
-                    ui.label(tr(state, "work_time"))
-                    ui.spacer()
-                    if state.timer.running:
-                        ui.badge(tr(state, "active"), tone=ui.Tone.SUCCESS)
-                ui.text(format_duration(state.timer.elapsed_seconds()), font=ui.FontRole.MONO, size=19.0, tabular=True)
-                ui.muted((state.timer.task_title or tr(state, "project_work"))[:28])
-                with ui.id_scope("sb_work_active"):
-                    with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
-                        if state.timer.running:
-                            if ui.button(tr(state, "pause"), variant=ui.ButtonVariant.SECONDARY, width=ui.GROW()):
-                                state.pause_work()
-                        else:
-                            if ui.button(tr(state, "resume"), variant=ui.ButtonVariant.PRIMARY, width=ui.GROW()):
-                                state.resume_work()
-                        if ui.icon_button(ui.Icon.SQUARE, tooltip=tr(state, "stop_and_log")):
-                            state.stop_and_log_work()
-            else:
-                with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
-                    ui.icon(ui.Icon.CLOCK, size=15, color=ui.Color.TEXT_MUTED)
-                    ui.label(tr(state, "nav_pomodoro"))
-                today_secs = state.db.user_today_work_seconds()
-                ui.muted(f"Today: {format_duration(today_secs)}")
-                with ui.id_scope("sb_work_idle"):
-                    if ui.button(
-                        tr(state, "pomo_start"),
-                        icon=ui.Icon.CLOCK,
-                        variant=ui.ButtonVariant.SECONDARY,
-                        width=ui.FILL,
-                    ):
-                        state.current_view = "pomodoro"
-                        state.pomo_tab = 0
+                        )
+
+                # Live Pomodoro / Work Time Sidebar Card (accent escalation)
+                with ui.card(id="sidebar_work_card", width=ui.FILL, pad=14, gap=8):
+                    if p_sess is not None:
+                        ringing = p_sess.is_ringing(now)
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            ui.icon(
+                                ui.Icon.BELL if ringing else ui.Icon.CLOCK,
+                                size=15,
+                                color=ui.Color.ACCENT,
+                            )
+                            ui.label(tr(state, "nav_pomodoro"))
+                            ui.spacer()
+                            ui.badge(
+                                "RING" if ringing else ("CHILL" if p_sess.is_break else "LIVE"),
+                                tone=ui.Tone.DANGER if ringing else ui.Tone.ACCENT,
+                            )
+
+                        # Clocks always read LTR (`+۰۰:۰۴` keeps `+` on the left in RTL)
+                        with ui.row(width=ui.FILL, direction=ui.TextDirection.LTR):
+                            if ringing:
+                                clk = format_pomo_ring(p_sess.ring_elapsed_seconds(now), fa=fa)
+                                ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, color=ui.Color.ACCENT, tabular=True, width=ui.FILL)
+                            elif p_sess.is_blackhole:
+                                clk = f"∞  {format_pomo_elapsed_clock(p_sess.elapsed_seconds(now), fa=fa)}"
+                                ui.text(clk, font=ui.FontRole.DISPLAY, size=19.0, tabular=True, width=ui.FILL)
+                            else:
+                                clk = format_pomo_clock(p_sess.remaining_seconds(now), fa=fa)
+                                ui.text(clk, font=ui.FontRole.DISPLAY, size=22.0, tabular=True, width=ui.FILL)
+
+                        ui.text(
+                            p_sess.task_title or tr(state, "project_work"),
+                            size=12.0,
+                            color=ui.Color.TEXT_MUTED,
+                            width=ui.FILL,
+                        )
+                        with ui.id_scope("sb_pomo_active"):
+                            if ringing:
+                                if ui.button(
+                                    tr(state, "pomo_confirm_work" if not p_sess.is_break else "pomo_continue_work"),
+                                    variant=ui.ButtonVariant.PRIMARY,
+                                    width=ui.FILL,
+                                ):
+                                    if p_sess.is_break:
+                                        state.pomodoro.continue_after_break(now=now)
+                                    else:
+                                        state.pomodoro.confirm_ring(now=now)
+                                    state.current_view = "pomodoro"
+                            else:
+                                if ui.button(
+                                    tr(state, "nav_pomodoro"),
+                                    icon=ui.Icon.EXTERNAL_LINK,
+                                    variant=ui.ButtonVariant.SECONDARY,
+                                    width=ui.FILL,
+                                ):
+                                    state.current_view = "pomodoro"
+                                    state.pomo_tab = 0
+                    elif state.timer.running or state.timer.accumulated > 0:
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            ui.icon(ui.Icon.CLOCK, size=15, color=ui.Color.SUCCESS)
+                            ui.label(tr(state, "work_time"))
+                            ui.spacer()
+                            if state.timer.running:
+                                ui.badge(tr(state, "active"), tone=ui.Tone.SUCCESS)
+                        ui.text(format_duration(state.timer.elapsed_seconds()), font=ui.FontRole.MONO, size=19.0, tabular=True)
+                        ui.muted((state.timer.task_title or tr(state, "project_work"))[:28])
+                        with ui.id_scope("sb_work_active"):
+                            with ui.row(width=ui.FILL, gap=8, align=ui.Align.CENTER):
+                                if state.timer.running:
+                                    if ui.button(tr(state, "pause"), variant=ui.ButtonVariant.SECONDARY, width=ui.GROW()):
+                                        state.pause_work()
+                                else:
+                                    if ui.button(tr(state, "resume"), variant=ui.ButtonVariant.PRIMARY, width=ui.GROW()):
+                                        state.resume_work()
+                                if ui.icon_button(ui.Icon.SQUARE, tooltip=tr(state, "stop_and_log")):
+                                    state.stop_and_log_work()
+                    else:
+                        with ui.row(width=ui.FILL, align=ui.Align.CENTER, gap=8):
+                            ui.icon(ui.Icon.CLOCK, size=15, color=ui.Color.TEXT_MUTED)
+                            ui.label(tr(state, "nav_pomodoro"))
+                        today_secs = state.db.user_today_work_seconds()
+                        ui.muted(f"Today: {format_duration(today_secs)}")
+                        with ui.id_scope("sb_work_idle"):
+                            if ui.button(
+                                tr(state, "pomo_start"),
+                                icon=ui.Icon.CLOCK,
+                                variant=ui.ButtonVariant.SECONDARY,
+                                width=ui.FILL,
+                            ):
+                                state.current_view = "pomodoro"
+                                state.pomo_tab = 0
 
         ui.separator()
 
@@ -744,6 +775,7 @@ _POMODORUS_MONO: dict[ui.Token, ui.Color] = {
 def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> None:
     """Render one frame of Hibi into ``ctx``."""
     global _COMPILED_THEME_CACHE
+    _handle_global_shortcuts(ctx, state, app)
     locale_manager.sync(
         ctx,
         state.language,
@@ -801,14 +833,15 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
         ctx.set_accent(ACCENT_MAP.get(state.accent, ui.Accent.BLUE))
 
     theme = ctx.theme
+    sc = state.ui_scale
     r_ctrl, r_panel, r_surf = RADIUS_PRESETS.get(state.corner_radius, RADIUS_PRESETS["default"])
-    theme.radius_control = r_ctrl
-    theme.radius_panel = r_panel
-    theme.radius_surface = r_surf
+    theme.radius_control = round(r_ctrl * sc, 1)
+    theme.radius_panel = round(r_panel * sc, 1)
+    theme.radius_surface = round(r_surf * sc, 1)
     c_sm, c_md, c_lg = DENSITY_PRESETS.get(state.ui_density, DENSITY_PRESETS["default"])
-    theme.control_sm = c_sm
-    theme.control_md = c_md
-    theme.control_lg = c_lg
+    theme.control_sm = round(c_sm * sc, 1)
+    theme.control_md = round(c_md * sc, 1)
+    theme.control_lg = round(c_lg * sc, 1)
     theme.motion = state.ui_motion
 
     if pomo_live:
@@ -852,8 +885,6 @@ def render_hibi(ctx: ui.UI, state: HibiState, app: Optional[ui.App] = None) -> N
         msg, tone = state.pending_toast
         ctx.toast(msg, tone=tone)
         state.pending_toast = None
-
-    _handle_global_shortcuts(ctx, state, app)
 
     if not state.active_project:
         with ui.column(
@@ -913,6 +944,7 @@ def main() -> None:
     try:
         app.run(draw)
     finally:
+        shutdown_markdown_lsp()
         state.cancel_git_op()
         state.pomodoro.bell.stop()
         if state.pomodoro.session is not None and state.pomodoro.session.is_blackhole:
