@@ -39,13 +39,14 @@ case "${CC_ARR[0]}" in
         case "$TARGET" in
             *wasm*)
                 if ! command -v wasm-ld >/dev/null 2>&1; then
-                    llvm_bin=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)
+                    # Debian/Ubuntu: /usr/lib/llvm-19/bin · Arch/Manjaro: /usr/lib/llvm/bin
+                    llvm_bin=$(for d in /usr/lib/llvm-*/bin /usr/lib/llvm/bin /usr/lib/llvm*/bin; do [ -x "$d/wasm-ld" ] && echo "$d"; done | sort -V | tail -1)
                     if [ -n "$llvm_bin" ] && [ -x "$llvm_bin/wasm-ld" ]; then
                         PATH="$llvm_bin:$PATH"
                         export PATH
                         echo "note: wasm-ld not on PATH; using $llvm_bin/wasm-ld"
                     else
-                        echo "error: wasm-ld not found; install it with: sudo apt-get install -y lld llvm" >&2
+                        echo "error: wasm-ld not found; install it (Debian/Ubuntu: sudo apt-get install -y lld llvm · Arch/Manjaro: sudo pacman -S lld llvm)" >&2
                         exit 1
                     fi
                 fi
@@ -56,7 +57,7 @@ esac
 
 if ! command -v "${CC_ARR[0]}" >/dev/null 2>&1; then
     echo "error: compiler not found: ${CC_ARR[0]}" >&2
-    echo "Ubuntu/debian: sudo apt-get install -y clang lld llvm" >&2
+    echo "Debian/Ubuntu: sudo apt-get install -y clang lld llvm · Arch/Manjaro: sudo pacman -S clang lld llvm" >&2
     exit 1
 fi
 
