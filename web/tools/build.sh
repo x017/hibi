@@ -28,6 +28,32 @@ LDFLAGS=(-nostdlib -Wl,--no-entry -Wl,--gc-sections -Wl,--strip-all \
          -Wl,-z,stack-size=4194304 -Wl,--initial-memory=16777216)
 
 read -ra CC_ARR <<< "$CC"
+
+# Debian/Ubuntu put wasm-ld in the versioned LLVM bindir (e.g.
+# /usr/lib/llvm-19/bin) which is not always on PATH; clang fails
+# with "posix_spawn failed" when it cannot exec it. Only clang
+# goes through wasm-ld — other compilers (e.g. zig cc) ship their
+# own linker, so leave them alone.
+case "${CC_ARR[0]}" in
+    *clang*)
+        case "$TARGET" in
+            *wasm*)
+                if ! command -v wasm-ld >/dev/null 2>&1; then
+                    llvm_bin=$(ls -d /usr/lib/llvm-*/bin 2>/dev/null | sort -V | tail -1 || true)
+                    if [ -n "$llvm_bin" ] && [ -x "$llvm_bin/wasm-ld" ]; then
+                        PATH="$llvm_bin:$PATH"
+                        export PATH
+                        echo "note: wasm-ld not on PATH; using $llvm_bin/wasm-ld"
+                    else
+                        echo "error: wasm-ld not found; install it with: sudo apt-get install -y lld llvm" >&2
+                        exit 1
+                    fi
+                fi
+                ;;
+        esac
+        ;;
+esac
+
 if ! command -v "${CC_ARR[0]}" >/dev/null 2>&1; then
     echo "error: compiler not found: ${CC_ARR[0]}" >&2
     echo "Ubuntu/debian: sudo apt-get install -y clang lld llvm" >&2
