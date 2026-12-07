@@ -1,0 +1,67 @@
+name: Deploy Hibi for Web to GitHub Pages
+
+# Builds web/src/hibi.c (the CUI port of the hibi desktop app) to WebAssembly
+# with plain clang — no Emscripten — and deploys web/site to GitHub Pages.
+# Enable it once: repo Settings → Pages → Build and deployment → GitHub Actions.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'web/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the wasm toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm
+          # wasm-ld and llvm-ar live in the versioned LLVM folder
+          echo "$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -1)" >> "$GITHUB_PATH"
+
+      - name: Use Node for the smoke test
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build hibi.wasm
+        run: ./web/tools/build.sh
+
+      - name: Smoke test the module
+        run: node web/tools/smoke.mjs
+
+      - name: Prepare the site
+        run: cp -rL web/site _site
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload the site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

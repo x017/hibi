@@ -6,6 +6,16 @@ You can attach Hibi to local Git repositories to track commits alongside tasks a
 
 ![Dashboard](docs/screenshots/dashboard.png)
 
+## Hibi for the Web
+
+There is a browser build of Hibi — **Hibi for Web** — in [`web/`](web/). It is the same local-first workspace (workspaces, kanban tasks with the quick-add grammar, Markdown-ish notes, a Pomodoro focus timer, and a dashboard) reimplemented in C on [CUI](https://github.com/yappologistic/CUI) and compiled to WebAssembly. No account, no server: data is stored in the browser's local storage on the device.
+
+- **Open it**: <https://x017.github.io/hibi/> (once GitHub Pages is enabled for the repo — see [`web/README.md`](web/README.md))
+- **Embed it on your site**: `<iframe src="https://x017.github.io/hibi/" style="width:100%;height:640px;border:0" title="Hibi"></iframe>`
+- **Built and deployed with GitHub Actions** (`.github/workflows/pages.yml`) — clang compiles `web/src/hibi.c` to `wasm` on every push to `main`.
+
+The web build does not include the desktop-only parts (Git repository tracking, the CLI, the system tray, screenshots). See [`web/README.md`](web/README.md) for details, development, and embedding.
+
 ## Install
 
 Requires Python 3.10+ and `git` on `PATH` if you use Git repositories.

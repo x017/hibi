@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Hibi — the local-first developer workspace</title>
+<meta name="description" content="Hibi for Web is the hibi desktop workspace — workspaces, tasks, notes and a Pomodoro focus timer — ported to C, compiled to WebAssembly, running entirely in your browser. No account, no server; your data stays on your device.">
+<meta name="theme-color" content="#121212">
+<meta property="og:title" content="Hibi — the local-first developer workspace">
+<meta property="og:description" content="Tasks, notes, Pomodoro focus timer and workspaces. Compiled from C to WebAssembly. Runs entirely in your browser — embed it on your own site.">
+<meta property="og:type" content="website">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="stage" aria-label="Hibi app"></main>
+
+<div class="hud" role="contentinfo">
+  <a class="hud-item" href="https://github.com/x017/hibi" target="_blank" rel="noreferrer" title="Hibi on GitHub" aria-label="Hibi on GitHub">
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.9a3.4 3.4 0 0 0-.9-2.6c3-.3 6.1-1.5 6.1-6.5a5.2 5.2 0 0 0-1.5-3.7 4.9 4.9 0 0 0-.1-3.4s-1.1-.3-3.7 1.3a12.7 12.7 0 0 0-6.8 0C5.4 2.7 4.3 3 4.3 3a4.9 4.9 0 0 0-.1 3.4 5.2 5.2 0 0 0-1.5 3.7c0 5 3.1 6.2 6.1 6.5a3.4 3.4 0 0 0-.9 2.6V22"/></svg>
+  </a>
+  <button class="hud-item" id="embed-open" title="Embed Hibi on your website" aria-label="Embed Hibi on your website" aria-haspopup="dialog">
+    <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 8-5 4 5 4M16 8l5 4-5 4M13 6l-2 12"/></svg>
+    <span>Embed</span>
+  </button>
+</div>
+
+<div class="embed-panel" id="embed-panel" role="dialog" aria-labelledby="embed-title" hidden>
+  <div class="embed-head">
+    <p id="embed-title">Embed Hibi</p>
+    <button class="hud-item" id="embed-close" aria-label="Close">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <p class="embed-sub">Paste this into your site. It loads the same app from this page — no account, no backend.</p>
+  <textarea id="embed-code" readonly rows="4" spellcheck="false"></textarea>
+  <div class="embed-actions">
+    <button class="btn" id="embed-copy">Copy snippet</button>
+    <a class="btn btn-ghost" href="https://github.com/x017/hibi/blob/main/web/README.md" target="_blank" rel="noreferrer">Docs</a>
+  </div>
+</div>
+
+<noscript>
+  <div class="noscript">
+    <h1>Hibi for Web</h1>
+    <p>Hibi is a C app compiled to WebAssembly. It needs JavaScript to run. The desktop version (Python/nexa) does not.</p>
+  </div>
+</noscript>
+<script type="module" src="js/hibi.js"></script>
+</body>
+</html>

@@ -8,3 +8,7 @@ wheels/
 
 # Virtual environments
 .venv
+
+# web build artifacts
+web/build/
+web/site/wasm/
