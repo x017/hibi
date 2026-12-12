@@ -3,6 +3,7 @@ name = "hibi"
 version = "0.1.1"
 description = "Hibi 日々"
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Parsa", email = "parsam280xyz@gmail.com" }
 ]
